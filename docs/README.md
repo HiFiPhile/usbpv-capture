@@ -20,6 +20,12 @@ for native CH56x capture on Windows or Linux.
   register commands, stream framing, timestamps, crash diagnosis, and validation.
 - [Remaining validation](../TODO.md): completed work and outstanding hardware coverage.
 
+## Vendor reports - 2026-12-17
+
+- [Full-speed HID PID errors in v3 auto mode](reports/2026-12-17/usbpv-v3-auto-fs.md)
+  ([简体中文](reports/2026-12-17/usbpv-v3-auto-fs.zh-CN.md)).
+  Includes vendor CLI commands, counter gaps, packet bytes and timing.
+
 ## Current performance evidence - 2026-09-27
 
 - [Native Linux backend and tuning](reports/2026-09-27/linux-native.md):

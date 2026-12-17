@@ -245,11 +245,13 @@ The summaries recorded 682 IO events, zero drops and zero speed mismatches.
 The libusb backend also passed a high-speed IO0 rising-edge test on Windows.
 
 Some captures during re-enumeration contained invalid PIDs and correctly
-returned incomplete. On this setup the supplied v3 CLI also reported two
-PID errors and 1,245 transactions without responses during eight seconds
-of steady full-speed traffic in auto mode. With the same device and filters,
-another eight seconds at fixed full speed returned 160 data packets and no PID
-errors or missing responses. Use `--speed full` for that workload.
+returned incomplete. On this setup the supplied v3 CLI recorded 1,243
+incomplete IN polls and two malformed DATA1 packets during eight seconds
+of steady full-speed traffic in auto mode. Both malformed packets showed
+the [same 21-bit offset](../reports/2026-12-17/usbpv-v3-auto-fs.md).
+With the same device and filters, another eight seconds at fixed full
+speed returned 160 data packets and no PID errors or missing responses.
+Use `--speed full` for that workload.
 
 ## Historical pre-v3 results
 

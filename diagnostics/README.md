@@ -4,6 +4,13 @@ Reports and reusable tools are tracked in Git. Large captures, dumps, generated
 source snapshots, logs, and diagnostic binaries stay in the ignored
 `diagnostics/artifacts/` directory.
 
+## 2026-12-17 vendor report
+
+The [v3 auto-speed report](../docs/reports/2026-12-17/usbpv-v3-auto-fs.md)
+has a [local evidence ZIP](artifacts/2026-12-17/usbpv-v3-auto-fs.zip).
+It includes the English and Chinese reports, original vendor cache,
+separate JSONL exports for each mode, checksums and an offline verifier.
+
 ## 2026-09-26 archive
 
 | Evidence | Location | Previous location |
