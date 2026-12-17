@@ -22,5 +22,6 @@ for measured load coverage and remaining hardware limits.
 - [x] Validate high-speed USB disk load over a SuperSpeed monitor link on Windows and Linux.
 - [x] Compare Linux CPU using the Windows write/read workload and test NAK-heavy burst recovery.
 - [ ] Extend sustained-load and queue-sizing coverage to other hosts, controllers, and traffic patterns.
-- [ ] Validate physical low-speed capture, cable-removal faults, and older CH56x revisions.
+- [x] Validate v3 high, full and low speed and both IO trigger channels on the NanoCH32V305.
+- [ ] Validate cable-removal faults and older CH56x revisions.
 - [ ] Extend the captured SETUP fixture with bulk, interrupt, and periodic transfers.

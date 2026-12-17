@@ -62,6 +62,26 @@ void framing() {
   for (std::size_t chunk = 1; chunk <= 65; ++chunk) check(0, chunk);
 }
 
+void already_high_speed() {
+  // First IO edge and HID transaction on the NanoCH32V305 in auto mode.
+  // The FPGA emitted no speed record before the IN/DATA0/ACK.
+  const Bytes wire{
+    0xe2,0x3d,0x55,9,8,0,0x3d,0x55,9,0,0,0,0,7,0,0,
+    0xa0,8,0,0x99,5,1,3,40,0,0,0,0,
+    0x19,0x4d,0xe3,0x0a,3,0,0x69,0x85,0x60,0,0,0,
+    0x23,0x72,0xe3,0x0a,11,0,0xc3,0x55,0x50,0x56,0x33,0x26,7,3,0xa5,0x58,0xc2,0,0,0,
+    0x32,0x93,0xe3,0x0a,1,0,0xd2,0,
+    0xe3,0xa0,0xe3,0x0a,4,0,10,2,1,0,0,0,
+    0xa0,8,0,5,0,0,1,8,0,0,0,0,0x32,0xb0,0xe3,0x0a,1,0,0xd2,0};
+  std::vector<Packet> packets;
+  usbpv::ProtocolParser parser(&packets, receive, UPV_Cap_Speed_Auto);
+  require(parser.feed(wire.data(), wire.size(), 1000000000) && parser.finish() &&
+          packets.size() == 6, "high-speed startup stream");
+  for (int i = 0; i < 4; ++i)
+    require(GetPacketSpeed(packets[i].status) == UPV_SPD_HIGH, "missing initial HS speed");
+  require(packets[5].status == UPV_SPD_FULL, "auto must keep tracking speed changes");
+}
+
 void lengths_and_flags() {
   Bytes wire;
   for (unsigned length = 1; length <= 1050; ++length) {
@@ -131,6 +151,6 @@ void malformed() {
 }
 }  // namespace
 int main() {
-  framing(); lengths_and_flags(); clocks(); malformed();
+  framing(); already_high_speed(); lengths_and_flags(); clocks(); malformed();
   std::cout << "v3 protocol tests passed\n";
 }

@@ -17,6 +17,12 @@ inline int packet_speed(unsigned speed) {
   return speeds[speed & 3];
 }
 
+// V3 auto detection starts on the high-speed PHY. An already active HS
+// bus produces packets immediately, with no speed-change event.
+inline int initial_packet_speed(UPV_CaptureSpeed speed) {
+  return speed == UPV_Cap_Speed_Auto ? UPV_SPD_HIGH : packet_speed(speed);
+}
+
 inline std::uint32_t little24(const std::uint8_t* p) {
   return p[0] | (p[1] << 8) | (p[2] << 16);
 }
@@ -29,7 +35,7 @@ inline std::uint64_t little56(const std::uint8_t* p) {
 class ProtocolParser {
  public:
   ProtocolParser(void* context, pfn_packet_handler callback, UPV_CaptureSpeed speed)
-      : context_(context), callback_(callback), speed_(packet_speed(speed)) {}
+      : context_(context), callback_(callback), speed_(initial_packet_speed(speed)) {}
   bool feed(const std::uint8_t* data, std::size_t size, std::uint64_t host_ns);
   bool started() const { return started_; }
   bool finish();

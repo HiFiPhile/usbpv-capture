@@ -153,10 +153,17 @@ is excluded from the raw USB output. Transfer boundaries can occur anywhere.
 | `E4` | Overflow reason, 24-bit lost count and four gap diagnostic bytes |
 | `E5` | Drop flags, reserved byte, 32-bit lost packet count and two reserved bytes |
 
-Validate the entire transaction before emitting any packet. A speed event
-selects high (0), full (1) or low (2) for the next packets. The decoder
-tracks changes even while callbacks are being flushed. In auto mode the
-codes also select pcapng interface IDs. For fixed speeds the requested
+Validate the entire transaction before emitting any packet. A control timeout
+during configuration or an invalid first record triggers one complete close
+and reconfiguration. Once a record has been decoded, never skip bytes or
+restart to hide a stream error.
+
+The auto PHY starts at high speed (0). On an already running high-speed
+link the first record can be a transaction or an IO edge, with no speed
+announcement. A speed event selects high (0), full (1) or low (2) for the
+next packets. The decoder tracks changes even while callbacks are being
+flushed. In auto mode the codes also select pcapng interface IDs. For
+fixed speeds the requested
 speed initializes the decoder and the output uses one interface.
 
 The hardware clock runs at 60 MHz. A short timestamp is extended using the
@@ -210,9 +217,39 @@ An earlier run recorded four IO1 transitions with no loss. A separate burst
 of 9,690 IO records produced 22 FPGA overflow reports with reason bit 2 and
 1,924 lost events. The CLI marked that run incomplete, with zero host queue
 drops. IO timestamps agreed with the 60 MHz clock to within one nanosecond.
-Matched triggers and high/low speed changes were tested by replay. The
-libusb transport and fault tests ran on Windows using MinGW. These checks
-do not establish v3 throughput on Linux or on a high-speed bus.
+The libusb transport and fault tests ran on Windows using MinGW. These
+checks do not establish v3 throughput on a Linux host.
+
+#### NanoCH32V305 USBHS and IO
+
+The test ran a RAM-only TinyUSB generic HID device on the NanoCH32V305
+USBHS port. The three builds selected high, full and low speed on the same
+controller. The low-speed build used eight-byte EP0 and HID reports. Each
+50 ms step changed one pin, cycling PC1:PC0 through 00, 01, 11 and 10.
+Reports contained the bytes `55 50 56 33`, a 16-bit little-endian sequence
+number, the two GPIO levels and `A5`. Matching reports to IO events showed
+PC0 connected to IO1 and PC1 to IO0 on this bench.
+
+At each speed, wait for the HID device to enumerate, then check rising,
+falling and either-edge triggers on each input with `--speed auto`. Verify
+the first saved edge and check that all packet timestamps follow it.
+Compare the levels with the matching HID report, and verify a fixed-speed
+capture separately. The first high-speed IO/IN/DATA0/ACK sequence is in
+`tests/protocol_test.cpp` as a regression fixture.
+
+The final WinUSB run passed all 64 captures, including 18 auto triggers,
+six fixed full-speed triggers, four fixed-speed reference captures and
+36 rapid restarts. TShark verified interface selection, timestamp order
+and CRC/PID checks for 29,350 packets (22,472 high, 6,272 full, 606 low).
+The summaries recorded 682 IO events, zero drops and zero speed mismatches.
+The libusb backend also passed a high-speed IO0 rising-edge test on Windows.
+
+Some captures during re-enumeration contained invalid PIDs and correctly
+returned incomplete. On this setup the supplied v3 CLI also reported two
+PID errors and 1,245 transactions without responses during eight seconds
+of steady full-speed traffic in auto mode. With the same device and filters,
+another eight seconds at fixed full speed returned 160 data packets and no PID
+errors or missing responses. Use `--speed full` for that workload.
 
 ## Historical pre-v3 results
 

@@ -1,7 +1,7 @@
 #define NOMINMAX
 #include "usbpv_native.hpp"
 #include "usbpv_protocol.hpp"
-#include "usbpv_device_scan.hpp"
+#include "usbpv_native_start.hpp"
 #include "usbpv_v3.hpp"
 #include <windows.h>
 #include <setupapi.h>
@@ -136,6 +136,7 @@ struct Device : V3Controller {
   std::mutex mutex;
   std::condition_variable ready;
   bool started = false;
+  bool invalid_first_record = false;
   std::string error;
 
   ~Device() {
@@ -213,8 +214,10 @@ struct Device : V3Controller {
     setup.Index = index;
     setup.Length = size;
     ULONG transferred = 0;
-    check(WinUsb_ControlTransfer(usb, setup, data, size, &transferred, nullptr),
-          "CH56x control transfer");
+    if (!WinUsb_ControlTransfer(usb, setup, data, size, &transferred, nullptr)) {
+      if (GetLastError() == ERROR_SEM_TIMEOUT) throw detail::ControlTimeout(request);
+      throw std::runtime_error(windows_error("CH56x control transfer"));
+    }
     if (transferred != size) throw std::runtime_error("short CH56x control transfer");
   }
   void write_image(const Byte* data, int length) override {
@@ -306,8 +309,10 @@ struct Device : V3Controller {
         received += n;
         const bool parsed = parser.feed(read.bytes.data(), n, wall_ns());
         if (batch_service) pending_batch = batch_service(context, !parsed);
-        if (!parsed)
+        if (!parsed) {
+          invalid_first_record = !parser.started();
           throw std::runtime_error(parser.error());
+        }
         if (!ready_reported && parser.started()) {
           std::lock_guard<std::mutex> lock(mutex);
           started = true;
@@ -367,19 +372,7 @@ UPV_HANDLE open_device(const CaptureOptions& options, void* context,
   last_error.clear();
   try {
     if (options.serial.empty() || !callback) throw std::runtime_error("invalid native capture options");
-    auto device = detail::find_device<Device>(device_paths(), options.serial);
-    device->configure(options);
-    device->batch_service = batch_service;
-    device->worker = std::thread(&Device::capture, device.get(), context, callback, options.speed);
-    std::unique_lock<std::mutex> lock(device->mutex);
-    const bool ready = device->ready.wait_for(lock, std::chrono::seconds(4), [&] {
-      return device->started || device->broken.load(std::memory_order_acquire);
-    });
-    const std::string error = device->error;
-    lock.unlock();
-    if (!ready || !error.empty()) throw std::runtime_error(
-        error.empty() ? "native capture startup timed out" : error);
-    return device.release();
+    return detail::start_device<Device>(device_paths(), options, context, callback, batch_service);
   } catch (const std::exception& ex) {
     last_error = ex.what();
     return nullptr;

@@ -109,6 +109,7 @@ void timed_publication() {
 }
 void auto_speed_and_io() {
   usbpv::CaptureContext context(16, UPV_Cap_Speed_Auto, {1, -1});
+  require(context.current_speed == UPV_SPD_HIGH, "auto starts on the high-speed PHY");
   context.accepting = true;
   const unsigned char ack[] = {0xd2};
   auto edge = [&](unsigned char bits) {

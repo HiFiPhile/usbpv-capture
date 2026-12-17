@@ -44,7 +44,7 @@ struct CaptureContext {
   explicit CaptureContext(std::size_t capacity, UPV_CaptureSpeed selected_speed,
                           IoTrigger trigger = {})
       : queue(capacity), expected_packet_speed(packet_speed(selected_speed)),
-        current_speed(expected_packet_speed), trigger(trigger), pending(256) {}
+        current_speed(initial_packet_speed(selected_speed)), trigger(trigger), pending(256) {}
   PacketQueue queue;
   Counters counters;
   const int expected_packet_speed;

@@ -23,7 +23,7 @@ endif
 all: $(TARGET)
 
 NATIVE_SOURCES += src/usbpv_v3.cpp
-$(TARGET): src/usbpv_capture.cpp src/usbpv_output.cpp src/usbpv_output.hpp src/usbpv_queue.hpp src/usbpv_capture_queue.hpp include/usbpv_lib.h $(NATIVE_SOURCES) $(NATIVE_HEADER) src/usbpv_protocol.hpp src/usbpv_native.hpp src/usbpv_device_scan.hpp src/usbpv_v3.hpp
+$(TARGET): src/usbpv_capture.cpp src/usbpv_output.cpp src/usbpv_output.hpp src/usbpv_queue.hpp src/usbpv_capture_queue.hpp include/usbpv_lib.h $(NATIVE_SOURCES) $(NATIVE_HEADER) src/usbpv_protocol.hpp src/usbpv_native.hpp src/usbpv_device_scan.hpp src/usbpv_native_start.hpp src/usbpv_v3.hpp
 	$(CXX) $(CXXFLAGS) $(NATIVE_CPPFLAGS) -Iinclude -o $@ src/usbpv_capture.cpp src/usbpv_output.cpp $(NATIVE_SOURCES) $(LDLIBS)
 
 build-make/usbpv_fpga.hpp: tools/embed-fpga.cmake vendor/v3/capture.bin

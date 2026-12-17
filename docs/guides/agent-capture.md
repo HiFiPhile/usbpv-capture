@@ -94,11 +94,18 @@ bus. The monitor link to the capture computer has its own speed.
 Auto captures declare three pcapng interfaces. High, full and low packets
 use interface IDs 0, 1 and 2 respectively. Fixed captures use a single
 interface. Ready and summary JSON distinguish requested `speed` from
-`current_speed`, which can be `unknown` before lock. Summary fields
-`high_packets`, `full_packets` and `low_packets` count saved packets.
+`current_speed`, the current PHY setting. Auto mode starts at high speed
+and follows speed changes. An active high-speed bus can produce packets
+without a speed event. Confirm bus activity using the summary fields
+`high_packets`, `full_packets` and `low_packets`, which count saved packets.
 The parser tracks speed through the startup flush. Later speed changes
 appear in the events file with `previous_speed` and `speed`. Packets with
 unknown speed or a mismatch in fixed mode count as capture loss.
+
+For a known full-speed bus, use `--speed full` if auto mode shows
+`rxerror` events, invalid packets, or IN tokens without responses. The
+[NanoCH32V305 checks](../reference/native-protocol.md#nanoch32v305-usbhs-and-io)
+reproduced this behavior with the supplied v3 CLI.
 
 Output directories must already exist. Use a fresh basename for each capture;
 the pcapng, events, summary, ready, and stop paths must be distinct and must
@@ -219,9 +226,12 @@ filtered capture, for example:
 ```
 
 NAKs can overwhelm the sniffer. The program drains callbacks for 250 ms by
-default before declaring itself ready; change this with `--flush-ms`. If a
-session still opens with corrupt packets, disconnect/reconnect or power-cycle
-the sniffer before retrying. Queue loss, oversized/corrupt callbacks, device
+default before declaring itself ready. Change this with `--flush-ms`. If a
+configuration control transfer times out or the first stream record is
+malformed, the program warns on stderr and reopens the sniffer once before
+readiness. A second failure ends startup. If the problem persists, reconnect
+or power-cycle the sniffer. After the first valid record, any framing failure
+ends the capture. Queue loss, oversized/corrupt callbacks, device
 overflow events, malformed native stream records, USB transport failures,
 and file write failures make the command return nonzero. Native shutdown
 disables capture, checks the transmitted byte count and hardware loss

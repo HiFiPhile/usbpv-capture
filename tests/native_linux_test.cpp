@@ -16,8 +16,9 @@
 #include <vector>
 
 namespace {
-enum class Fault { None, Submit, Completion, Malformed, NoStart, NoStop, BadVersion, BadEcho,
-                   BadIo, MissingTail, FifoDrop, SdramDrop };
+enum class Fault { None, Submit, Completion, Malformed, BadFirstOnce, BadAfterData,
+                   ConfigTimeout, ConfigTimeoutOnce, StopTimeout,
+                   NoStart, NoStop, BadVersion, BadEcho, BadIo, MissingTail, FifoDrop, SdramDrop };
 Fault fault;
 int submit_count, fail_submit, allocations, claims, callbacks, forced_flushes;
 bool streaming;
@@ -29,7 +30,7 @@ std::vector<unsigned char> stream;
 std::array<unsigned char, 256> window;
 std::array<unsigned char, 20> response;
 unsigned char address;
-unsigned image_bytes, sent;
+unsigned image_bytes, sent, loads;
 std::array<unsigned, 8> groups;
 libusb_device* devices[] = {reinterpret_cast<libusb_device*>(1), nullptr};
 libusb_endpoint_descriptor endpoints[2]{};
@@ -41,7 +42,7 @@ void reset(Fault f = Fault::None, int at = 0) {
   fault = f; fail_submit = at; submit_count = callbacks = forced_flushes = 0;
   streaming = false; stream.clear();
   window = {}; groups = {};
-  image_bytes = sent = address = 0;
+  image_bytes = sent = address = loads = 0;
   window[0] = 0x5a; window[1] = 0xa5; window[2] = 2;
   window[0xe0] = 0x43; window[0xe1] = 2; window[0xe5] = 2;
   if (fault == Fault::SdramDrop) window[0xf9] = 1;
@@ -105,6 +106,8 @@ int LIBUSB_CALL libusb_control_transfer(libusb_device_handle*, uint8_t type, uin
       if (fault == Fault::BadVersion) data[0]--;
     } else {
       assert(size == 2 && image_bytes == 639567);
+      if (fault == Fault::ConfigTimeout || (fault == Fault::ConfigTimeoutOnce && loads == 1))
+        return LIBUSB_ERROR_TIMEOUT;
       data[0] = 3; data[1] = 7;
     }
   } else if (request == 0x7c) {
@@ -136,16 +139,19 @@ int LIBUSB_CALL libusb_control_transfer(libusb_device_handle*, uint8_t type, uin
         if (w == 0xe2 && (v & 1)) {
           streaming = true;
           window[0xe3] = 1;
-          if (fault == Fault::Malformed) stream.assign(6, 0xee);
+          if (fault == Fault::Malformed || (fault == Fault::BadFirstOnce && loads == 1))
+            stream.assign(6, 0xee);
           else if (fault != Fault::NoStart) {
             if (v == 0x11) stream = {0xe3,0,0,0,4,0,10,2,1,0,0,0};
             else assert(v == 1);
             const unsigned char record[] = {0xa0,8,0,5,0,0,1,12,0,0,0,0,
                                             0x15,1,0,0,3,0,0xa5,0x7f,0x53,0,0,0};
             stream.insert(stream.end(), std::begin(record), std::end(record));
+            if (fault == Fault::BadAfterData) stream.insert(stream.end(), 6, 0xee);
           }
           sent = static_cast<unsigned>(stream.size());
         } else if (w == 0xe2 && streaming) {
+          if (fault == Fault::StopTimeout) return LIBUSB_ERROR_TIMEOUT;
           if (fault != Fault::NoStop) window[0xe3] = 0;
           // A complete event is still in flight at stop.
           if (fault != Fault::MissingTail)
@@ -156,8 +162,14 @@ int LIBUSB_CALL libusb_control_transfer(libusb_device_handle*, uint8_t type, uin
     }
   } else {
     assert(!size && type == 0x40);
-    if (request == 0x73) assert(value == 0xc24f && index == 0x0900);
-    else assert(request == 0x78 || request == 0x79 || request == 0x74);
+    if (request == 0x73) {
+      assert(value == 0xc24f && index == 0x0900);
+      assert(pending.empty() && allocations == 0 && claims == 1 && dma_allocations == 0);
+      ++loads;
+      image_bytes = 0;
+      stream.clear();
+      streaming = false;
+    } else assert(request == 0x78 || request == 0x79 || request == 0x74);
   }
   return size;
 }
@@ -244,23 +256,33 @@ int main() {
   assert(handle && get_monitor_speed(handle) == 1 && close_device(handle) == 0);
   assert(callbacks == 2 && window[0xe4] == 0x45 && window[0xe6] == 1);
   assert(window[0x30] == 0xff && window[0x31] == 0x7f);
+  for (auto f : {Fault::BadFirstOnce, Fault::ConfigTimeoutOnce}) {
+    reset(f);
+    handle = open_device(options, nullptr, packet);
+    assert(handle && close_device(handle) == 0 && loads == 2 && callbacks == 2);
+  }
+  reset(Fault::BadAfterData);
+  handle = open_device(options, nullptr, packet);
+  if (handle) assert(close_device(handle) == -1);
+  assert(get_last_error() == -1 && loads == 1 && callbacks == 1);
   for (int at : {1, 5, 32, 33}) {
     reset(Fault::Submit, at);
     handle = open_device(options, nullptr, packet);
     if (handle) assert(close_device(handle) == -1);
     else assert(get_last_error() == -1);
   }
-  for (auto f : {Fault::Completion, Fault::Malformed, Fault::NoStart,
+  for (auto f : {Fault::Completion, Fault::Malformed, Fault::ConfigTimeout, Fault::NoStart,
                  Fault::BadVersion, Fault::BadIo, Fault::BadEcho}) {
     reset(f);
     handle = open_device(options, nullptr, packet);
     assert(!handle && get_last_error() == -1);
+    if (f == Fault::Malformed || f == Fault::ConfigTimeout) assert(loads == 2 && callbacks == 0);
     if (f == Fault::BadVersion) assert(image_bytes == 0);
   }
-  for (auto f : {Fault::NoStop, Fault::MissingTail, Fault::FifoDrop, Fault::SdramDrop}) {
+  for (auto f : {Fault::NoStop, Fault::StopTimeout, Fault::MissingTail, Fault::FifoDrop, Fault::SdramDrop}) {
     reset(f);
     handle = open_device(options, nullptr, packet);
-    assert(handle && close_device(handle) == -1);
+    assert(handle && close_device(handle) == -1 && loads == 1);
   }
   reset();
   options.io_mask = 4;
