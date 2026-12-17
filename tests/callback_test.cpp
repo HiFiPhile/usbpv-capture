@@ -1,4 +1,5 @@
 #include "usbpv_capture_queue.hpp"
+#include "usbpv_pre.hpp"
 #include <cstdlib>
 #include <iostream>
 
@@ -126,9 +127,48 @@ void auto_speed_and_io() {
   require(context.counters.io_events == 1 && context.counters.data_packets == 3 &&
           context.counters.speed_mismatches == 1, "auto must reject unknown speeds");
 }
+
+void pre_filter_boundaries() {
+  usbpv::native::CaptureOptions options;
+  options.speed = UPV_Cap_Speed_Low;
+  options.fs_pre = true;
+  options.filters = {{15, 1}};
+  usbpv::CaptureContext context(16, options.speed, {0, 1});
+  usbpv::PreCapture pre(context, options);
+  context.accepting = true;
+  auto packet = [&](unsigned ns, std::initializer_list<unsigned char> data) {
+    usbpv::PreCapture::receive(&pre, 1, ns, data.begin(), data.size(), UPV_SPD_LOW);
+  };
+  auto edge = [&](unsigned ns, unsigned char bits) {
+    const unsigned char io[] = {0,0,0,0,0,0,0,bits};
+    usbpv::PreCapture::receive(&pre, 1, ns, io, sizeof(io), (usbpv::kIoEvent << 4) | UPV_SPD_LOW);
+  };
+  packet(0, {0x69,0x8f,0xa8});
+  edge(1, 5);
+  packet(2, {0xd2});  // The token preceded the trigger.
+  packet(3, {0xe1,0x8f,0xa8});
+  packet(4, {0xc3,0,0});
+  edge(5, 4);
+  packet(6, {0x5a});  // Suppress the whole OUT poll, keep both edges.
+  packet(7, {0x2d,0x8f,0xa8});
+  packet(8, {0xc3,0,0});
+  packet(9, {0xd2});
+  packet(10, {0x69,0x8f,0xa8});
+  packet(1000010, {0x5a});  // A stale token cannot own a later NAK.
+  packet(1000020, {0x69,0x8f,0xa8});
+  pre.finish();
+  require(context.triggered && context.counters.before_trigger == 1, "PRE trigger boundary");
+  require(context.counters.data_packets == 5 && context.counters.io_events == 2,
+          "PRE response or IO filter");
+  std::vector<usbpv::PacketSlot> output;
+  require(context.queue.pop_batch(output, 16) == 7, "PRE tail missing");
+  const unsigned expected[] = {1,5,7,8,9,10,1000020};
+  for (std::size_t i = 0; i < 7; ++i)
+    require(output[i].nanoseconds == expected[i], "PRE order or timestamp changed");
+}
 }  // namespace
 int main() {
   native_batches(); errors_and_full_queue(); callbacks_without_packets(); timed_publication();
-  auto_speed_and_io();
+  auto_speed_and_io(); pre_filter_boundaries();
   std::cout << "callback tests passed (partial batches, stop, counters, errors)\n";
 }

@@ -22,6 +22,8 @@ for native CH56x capture on Windows or Linux.
 
 ## Hardware and vendor reports - 2026-12-17
 
+- [Low-speed PRE traffic behind a full-speed hub](reports/2026-12-17/hub-pre.md)
+  covers PRE markers, low-speed HID and control packets, and filter behavior.
 - [Hub upstream SPLIT capture and hardware filters](reports/2026-12-17/hub-split.md)
   covers low- and full-speed HID traffic and stopping during a burst of NYETs.
 

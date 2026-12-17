@@ -120,7 +120,7 @@ capture engine reset before programming the following window registers.
 | --- | --- |
 | `E2` | Stop `00`, reset `0E`, start fixed `01` or auto `11` |
 | `E3` | Capture enable readback in bit 0 |
-| `E4/E5` | Fixed PHY high/full/low `48/45/46`, write with bit 7 set and poll status before readback |
+| `E4/E5` | Fixed PHY high/full/low/fs_pre `48/45/46/47`, write with bit 7 set and poll status before readback |
 | `30/31/32` | Transaction type, response and status masks, default `EF/7D/03` |
 | `E6` | Filter enable bit 0, keep matches bit 1, apply bit 2 |
 | `E7`, `E8..EB` | Group index 0..7, then little-endian condition word |
@@ -133,6 +133,15 @@ mode with empty groups still applies the global SOF and NAK masks.
 For a split IN, the type mask must include both SPLIT (bit 7) and IN
 (bit 0). Address and endpoint conditions match the inner token.
 See the [hub filter tests](../reports/2026-12-17/hub-split.md).
+
+For `fs_pre`, write `C7` to `E4`, wait for `E5 & 7 == 2` and verify
+`E4 == 47`. The output contains low-speed packets in individual `A0`
+groups. The full-speed PRE itself appears only in a separate full-speed
+capture. To preserve responses the CLI leaves all endpoint groups empty
+and enables NAKs in hardware. The [host filter](../../src/usbpv_pre.hpp)
+holds up to a token and a DATA packet until the handshake. Another token,
+a gap of at least one millisecond or capture end releases a partial
+exchange. IO edges pass through independently.
 
 After flushing stale input, restart the FIFO with `40 79` value 1 and queue
 bulk reads before enabling capture. Only stream bytes appear on bulk IN.

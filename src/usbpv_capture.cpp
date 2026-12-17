@@ -1,6 +1,7 @@
 #include "usbpv_lib.h"
 #include "usbpv_output.hpp"
 #include "usbpv_capture_queue.hpp"
+#include "usbpv_pre.hpp"
 
 #include <algorithm>
 #include <array>
@@ -210,8 +211,10 @@ void print_help() {
       "USBPV agent capture\n\n"
       "Usage:\n"
       "  usbpv_capture list\n"
-      "  usbpv_capture capture --speed auto|high|full|low --output FILE [options]\n\n"
+      "  usbpv_capture capture --speed auto|high|full|low|fs_pre --output FILE [options]\n\n"
       "Capture options:\n"
+      "  --speed fs_pre       Decode low-speed packets behind a full-speed hub.\n"
+      "                       Use full for PRE markers. fs_pre filters on the host.\n"
       "  --serial SN          Select device; one connected device is auto-selected\n"
       "  --io MASK            Record IO edges (1 IO0, 2 IO1, 3 both, default 0)\n"
       "  --trigger-io N:EDGE  Save from IO0 or IO1 edge (e.g. 0:rising, 1:falling, 0:any)\n"
@@ -222,8 +225,8 @@ void print_help() {
       "  --queue-capacity N   Preallocated packet slots (default 16384)\n"
       "  --include-sof        Enable high-volume SOF packets\n"
       "  --include-nak        Enable dangerous, very high-volume NAK packets\n"
-      "  --accept ADDR:EP     Hardware accept filter; repeat up to eight times\n"
-      "  --drop ADDR:EP       Hardware drop filter; repeat up to eight times\n"
+      "  --accept ADDR:EP     Accept filter; repeat up to eight times\n"
+      "  --drop ADDR:EP       Drop filter; repeat up to eight times\n"
       "  --ready-file PATH    Create after flushing, immediately before capture\n"
       "  --stop-file PATH     Stop when this path appears\n"
       "\n"
@@ -252,12 +255,13 @@ bool parse_capture_args(int argc, char** argv, Config& config, std::string& erro
       if (!take_value(argc, argv, i, value, error)) return false;
       speed_set = true;
       config.speed_name = value;
+      config.fs_pre = value == "fs_pre";
       if (value == "auto") config.speed = UPV_Cap_Speed_Auto;
       else if (value == "high") config.speed = UPV_Cap_Speed_High;
       else if (value == "full") config.speed = UPV_Cap_Speed_Full;
-      else if (value == "low") config.speed = UPV_Cap_Speed_Low;
+      else if (value == "low" || config.fs_pre) config.speed = UPV_Cap_Speed_Low;
       else {
-        error = "--speed must be auto, high, full, or low";
+        error = "--speed must be auto, high, full, low, or fs_pre";
         return false;
       }
     } else if (arg == "--io") {
@@ -338,7 +342,7 @@ bool parse_capture_args(int argc, char** argv, Config& config, std::string& erro
     }
   }
   if (!speed_set) {
-    error = "--speed auto|high|full|low is required";
+    error = "--speed auto|high|full|low|fs_pre is required";
     return false;
   }
   if (config.output.empty()) {
@@ -353,7 +357,7 @@ bool parse_capture_args(int argc, char** argv, Config& config, std::string& erro
       config.idle_timeout_seconds == 0.0 && config.stop_file.empty()) {
     std::cerr << "warning: capture is unbounded; stop it with Ctrl+C\n";
   }
-  if (config.flags & UPV_FLAG_NAK) {
+  if ((config.flags & UPV_FLAG_NAK) && !config.fs_pre) {
     std::cerr << "warning: NAK capture can overwhelm or jam the sniffer; use a short duration and hardware filter\n";
   }
   return true;
@@ -758,8 +762,12 @@ int run_capture(int argc, char** argv) {
   if (!select_device(config, error)) return emit_error("device_selection", error, 4);
 
   CaptureContext context(config.queue_capacity, config.speed, config.trigger);
-  UPV_HANDLE device = usbpv::native::open_device(config, &context, packet_callback,
-                                                  service_callback_batch);
+  usbpv::PreCapture pre(context, config);
+  const bool filter_pre = config.fs_pre && (!config.filters.empty() || !(config.flags & UPV_FLAG_NAK));
+  UPV_HANDLE device = filter_pre
+      ? usbpv::native::open_device(pre.hardware_options(), &pre, usbpv::PreCapture::receive,
+                                    usbpv::PreCapture::service)
+      : usbpv::native::open_device(config, &context, packet_callback, service_callback_batch);
   if (!device) {
     return emit_error("device_open", native_error(),
                       5);
@@ -863,6 +871,7 @@ int run_capture(int argc, char** argv) {
 
   // Accept the device tail while stop drains outstanding transfers.
   const int close_result = usbpv::native::close_device(device);
+  if (filter_pre) pre.finish();
   context.queue.stop();
   writer.join();
   const double elapsed = std::chrono::duration<double>(

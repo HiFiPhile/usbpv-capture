@@ -7,6 +7,8 @@ and machine-readable capture status for embedded USB debugging and automation.
 Use `--speed auto` for hardware detection or select `low` (1.5 Mb/s), `full`
 (12 Mb/s), or `high` (480 Mb/s). The sniffer's SuperSpeed monitor link carries
 USB 2.0 captures to the computer. SOF and NAK capture are disabled by default.
+On the upstream side of a full-speed hub, use `--speed full` for PRE markers
+and `--speed fs_pre` for the [low-speed packets that follow PRE](docs/guides/agent-capture.md#low-speed-traffic-behind-a-full-speed-hub).
 
 **Firmware requirement.** This version uses the USBPV v3 capture image on
 CH56x boards with MCU firmware `2026.12.09.212`. It loads the FPGA on each

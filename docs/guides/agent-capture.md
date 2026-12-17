@@ -89,12 +89,13 @@ New-Item -ItemType Directory -Force captures | Out-Null
 One available sniffer is selected automatically. With multiple devices, pass
 `--serial SN` using a serial returned by `list`. Supply `--speed auto` to
 follow hardware speed changes, or choose `low`, `full`, or `high` for a fixed
-bus. The monitor link to the capture computer has its own speed.
+bus. Use `fs_pre` to decode low-speed packets on the upstream side of a
+full-speed hub. The monitor link to the capture computer has its own speed.
 
 Auto captures declare three pcapng interfaces. High, full and low packets
 use interface IDs 0, 1 and 2 respectively. Fixed captures use a single
 interface. Ready and summary JSON distinguish requested `speed` from
-`current_speed`, the current PHY setting. Auto mode starts at high speed
+`current_speed`, the decoded packet speed. Auto mode starts at high speed
 and follows speed changes. An active high-speed bus can produce packets
 without a speed event. Confirm bus activity using the summary fields
 `high_packets`, `full_packets` and `low_packets`, which count saved packets.
@@ -240,7 +241,34 @@ and checks the byte count and hardware loss counters before releasing buffers.
 Run `usbpv_capture help` for all options. Address filters accept USB addresses
 0..127, endpoints 0..15, and `*` as a wildcard. Quote wildcard filters in the
 shell, for example `--accept "5:*"`. Up to eight `--accept` or eight `--drop`
-pairs can be sent to the hardware; the two modes cannot be combined.
+pairs are supported. Choose one mode per capture. The FPGA applies these
+filters in every mode except `fs_pre`.
+
+### Low-speed traffic behind a full-speed hub
+
+The v3 receiver provides two separate views of the upstream wire. Use
+`full` to see the PRE PID (`0x3c`, shown as PRE/ERR in Wireshark). Use
+`fs_pre` to decode the following low-speed packets. Only the latter view
+shows the low-speed tokens, payloads and handshakes. Use `low` on a
+direct low-speed link.
+
+```powershell
+.\build\Release\usbpv_capture.exe capture --speed full --duration 1 --output markers.pcapng
+.\build\Release\usbpv_capture.exe capture --speed fs_pre --duration 1 --include-nak `
+  --accept 15:1 --output low-speed.pcapng
+```
+
+Replace `15:1` with the downstream address and endpoint. Omit the address
+filter when looking for PRE itself because the marker has no address.
+The `fs_pre` pcapng uses the low-speed link type. The summary records
+`"speed":"fs_pre"`, `"current_speed":"low"` and `low_packets`.
+
+In `fs_pre` mode the FPGA sends separate records for the token, data and
+handshake. The CLI applies address, endpoint and NAK filters on the host
+to keep responses with their tokens. This does not reduce monitor traffic.
+With an address or endpoint filter, a response at the start without a
+matching token is excluded. A final token may be visible if the capture
+ends before the handshake. See the [PRE hardware checks](../reports/2026-12-17/hub-pre.md).
 
 ### Split transactions on a hub's upstream port
 

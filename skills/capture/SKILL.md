@@ -32,7 +32,10 @@ Only CH56x sniffers are supported, not older FTDI models.
 2. With the v3 build use `--speed auto` when the speed is unknown or can
    change. Fixed `--speed low`, `full`, and `high` are available. The SuperSpeed
    monitor connection does not determine the captured bus speed and cannot
-   capture SuperSpeed bus traffic.
+   capture SuperSpeed bus traffic. On a full-speed hub's upstream port,
+   use `full` without an address filter for PRE markers and `fs_pre` for
+   low-speed packets. They require separate captures. On the high-speed
+   side of a hub use `auto` or `high` to see SPLIT transactions.
 3. Create the output directory and choose a fresh basename, typically under
    the checkout's ignored `captures/` directory. The pcapng, events, summary,
    ready, and stop paths must all be distinct and must not already exist.
@@ -95,7 +98,9 @@ the signal. Duration includes the trigger wait. Check `triggered`,
 - SOF and NAK are disabled by default. Enable SOF when frame timing matters.
   Enable NAK only for a short, tightly filtered investigation: NAK traffic can
   overwhelm the sniffer.
-- Hardware filters accept addresses 0..127, endpoints 0..15, and `*` wildcards.
+- Filters accept addresses 0..127, endpoints 0..15, and `*` wildcards.
+  The host applies endpoint and NAK filters in `fs_pre` mode because the
+  hardware reports tokens, data and handshakes separately in that mode.
   Quote wildcards, for example `--accept "5:*"`. Use up to eight `--accept`
   pairs or eight `--drop` pairs; the modes cannot be mixed. Avoid filters that
   omit enumeration or address changes needed for the requested diagnosis.

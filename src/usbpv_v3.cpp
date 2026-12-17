@@ -89,7 +89,8 @@ void V3Controller::set_filters(const CaptureOptions& options) {
 
 void V3Controller::configure(const CaptureOptions& options) {
   using namespace std::chrono_literals;
-  if (options.io_mask > 3 || options.filters.size() > 8 || options.speed > UPV_Cap_Speed_Auto)
+  if (options.io_mask > 3 || options.filters.size() > 8 || options.speed > UPV_Cap_Speed_Auto ||
+      (options.fs_pre && options.speed != UPV_Cap_Speed_Low))
     throw std::runtime_error("invalid v3 capture options");
   automatic_ = options.speed == UPV_Cap_Speed_Auto;
   std::array<Byte, 4> version{};
@@ -124,7 +125,7 @@ void V3Controller::configure(const CaptureOptions& options) {
   write_window(kCapture, 0x0e);
   if (!automatic_) {
     constexpr Byte phy[] = {0x48, 0x45, 0x46};
-    const auto speed = phy[options.speed];
+    const Byte speed = options.fs_pre ? 0x47 : phy[options.speed];
     write_window(kCapture, 0);
     write_window(0xe4, speed | 0x80);
     const auto limit = std::chrono::steady_clock::now() + 500ms;

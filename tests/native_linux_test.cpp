@@ -282,6 +282,17 @@ int main() {
   assert(handle && get_monitor_speed(handle) == 1 && close_device(handle) == 0);
   assert(callbacks == 2 && window[0xe4] == 0x45 && window[0xe6] == 1);
   assert(capture_types == 0xff && window[0x31] == 0x7f);
+  reset();
+  options.fs_pre = true;
+  assert(!open_device(options, nullptr, packet) && loads == 0);
+  options.speed = UPV_Cap_Speed_Low;
+  handle = open_device(options, nullptr, packet);
+  assert(handle && close_device(handle) == 0 && window[0xe4] == 0x47);
+  options.fs_pre = false;
+  reset();
+  handle = open_device(options, nullptr, packet);
+  assert(handle && close_device(handle) == 0 && window[0xe4] == 0x46);
+  options.speed = UPV_Cap_Speed_Full;
   reset(Fault::PendingGroup);
   handle = open_device(options, nullptr, packet);
   assert(handle && close_device(handle) == 0 && callbacks == 4);

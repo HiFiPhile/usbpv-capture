@@ -13,6 +13,7 @@ struct EndpointFilter {
 struct CaptureOptions {
   std::string serial;
   UPV_CaptureSpeed speed = UPV_Cap_Speed_Auto;
+  bool fs_pre = false;  // Decode low-speed traffic behind a full-speed hub.
   std::uint8_t flags = UPV_FLAG_ALL & ~(UPV_FLAG_SOF | UPV_FLAG_NAK);
   std::uint8_t io_mask = 0;
   bool accept = true;
