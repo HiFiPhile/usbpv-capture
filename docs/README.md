@@ -20,7 +20,10 @@ for native CH56x capture on Windows or Linux.
   register commands, stream framing, timestamps, crash diagnosis, and validation.
 - [Remaining validation](../TODO.md): completed work and outstanding hardware coverage.
 
-## Vendor reports - 2026-12-17
+## Hardware and vendor reports - 2026-12-17
+
+- [Hub upstream SPLIT capture and hardware filters](reports/2026-12-17/hub-split.md)
+  covers low- and full-speed HID traffic and stopping during a burst of NYETs.
 
 - [Full-speed HID PID errors in v3 auto mode](reports/2026-12-17/usbpv-v3-auto-fs.md)
   ([简体中文](reports/2026-12-17/usbpv-v3-auto-fs.zh-CN.md)).

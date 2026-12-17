@@ -41,8 +41,9 @@ If every probe fails, enumeration reports the first probe error; configuration
 and startup failures on the selected sniffer still fail capture.
 
 Start verifies capture enable and waits for a complete v3 record. Stop
-verifies disable, drains the byte count reported by the hardware, then
-cancels and reaps remaining reads before freeing buffers or handles. Cancellation alone does not release
+blocks new transactions, drains pending bytes, verifies capture disable
+and rechecks the byte count. The reader cancels and reaps remaining reads
+before freeing buffers or handles. Cancellation alone does not release
 buffer ownership; see Microsoft's [CancelIoEx contract](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex).
 Windows sets a one-second timeout for bulk image writes. Idle stream reads
 remain pending and are polled every 20 ms so idle buses do not lose partial
@@ -129,12 +130,20 @@ A condition word stores the address in bits 0..6 and endpoint in 7..10.
 Bits 16 and 17 enable each comparison. Bit 19 enables the group. Conditions
 within a group are ANDed and groups are ORed. Without address filters, drop
 mode with empty groups still applies the global SOF and NAK masks.
+For a split IN, the type mask must include both SPLIT (bit 7) and IN
+(bit 0). Address and endpoint conditions match the inner token.
+See the [hub filter tests](../reports/2026-12-17/hub-split.md).
 
 After flushing stale input, restart the FIFO with `40 79` value 1 and queue
 bulk reads before enabling capture. Only stream bytes appear on bulk IN.
-Stop disables capture and checks the received byte count against registers
-`38..3B` modulo 2^32, FIFO drops at `44..47` and SDRAM drops at window
-`F9..FC`. A timeout, hardware loss, or incomplete record fails the capture.
+On stop, both backends clear window `30`, apply the current filter mode
+through `E6` and clear `ED` in one batch. Keep bulk reads active until
+the received byte count matches registers `38..3B` modulo 2^32. Disable
+capture at that point, or after 250 ms if bus events keep the reader busy.
+Check the byte count again after disable to include any final records,
+then verify FIFO drops at `44..47` and SDRAM drops at window `F9..FC`.
+The drain has a two-second deadline. A timeout, hardware loss or incomplete
+record fails the capture.
 
 ## V3 capture stream
 

@@ -17,11 +17,13 @@
 
 namespace {
 enum class Fault { None, Submit, Completion, Malformed, BadFirstOnce, BadAfterData,
-                   ConfigTimeout, ConfigTimeoutOnce, StopTimeout,
+                   ConfigTimeout, ConfigTimeoutOnce, StopTimeout, StopGate, PendingGroup, PendingEvent,
                    NoStart, NoStop, BadVersion, BadEcho, BadIo, MissingTail, FifoDrop, SdramDrop };
 Fault fault;
 int submit_count, fail_submit, allocations, claims, callbacks, forced_flushes;
 bool streaming;
+unsigned char capture_types, capture_io;
+bool gate_applied;
 bool dma_enabled = true;
 unsigned short monitor_packet_size = 512;
 int dma_allocations;
@@ -40,7 +42,7 @@ libusb_config_descriptor config{};
 void reset(Fault f = Fault::None, int at = 0) {
   assert(pending.empty() && allocations == 0 && claims == 0 && dma_allocations == 0);
   fault = f; fail_submit = at; submit_count = callbacks = forced_flushes = 0;
-  streaming = false; stream.clear();
+  streaming = gate_applied = false; stream.clear();
   window = {}; groups = {};
   image_bytes = sent = address = loads = 0;
   window[0] = 0x5a; window[1] = 0xa5; window[2] = 2;
@@ -130,13 +132,34 @@ int LIBUSB_CALL libusb_control_transfer(libusb_device_handle*, uint8_t type, uin
       else if (reg == 9) {
         const auto w = address++;
         window[w] = v;
-        if (w == 0xe6) window[w] &= 3;
+        if (w == 0xe6) {
+          window[w] &= 3;
+          if (streaming && (v & 4) && !window[0x30]) {
+            if (fault == Fault::StopGate) return LIBUSB_ERROR_IO;
+            gate_applied = true;
+            // A bus event counted before disable but only delivered after it
+            // must not prevent the reader from ever sending the stop command.
+            if (fault == Fault::PendingEvent) sent += 12;
+            if (fault == Fault::PendingGroup) {
+              // The last queued start-split reaches bulk IN only if capture
+              // stays enabled while the host services outstanding reads.
+              const unsigned char group[] = {
+                0xa0,8,0,9,0x8f,0x81,2,24,0,0,0,0,
+                0x18,3,0,0,4,0,0x78,5,0x82,0xfe,0,0,
+                0x19,4,0,0,3,0,0x69,0x8f,0xa8,0,0,0};
+              stream.insert(stream.end(), std::begin(group), std::end(group));
+              sent += sizeof(group);
+            }
+          }
+        }
         if (w == 0xed && fault == Fault::BadIo) window[w] ^= 1;
         if (w == 0xe4) window[w] &= 0x7f;
         if (w == 0xeb) {
           groups[window[0xe7]] = window[0xe8] | (window[0xe9] << 8) | (window[0xea] << 16);
         }
         if (w == 0xe2 && (v & 1)) {
+          capture_types = window[0x30];
+          capture_io = window[0xed];
           streaming = true;
           window[0xe3] = 1;
           if (fault == Fault::Malformed || (fault == Fault::BadFirstOnce && loads == 1))
@@ -151,12 +174,14 @@ int LIBUSB_CALL libusb_control_transfer(libusb_device_handle*, uint8_t type, uin
           }
           sent = static_cast<unsigned>(stream.size());
         } else if (w == 0xe2 && streaming) {
+          if (fault == Fault::PendingGroup)
+            assert(gate_applied && stream.empty() && callbacks == 3);
           if (fault == Fault::StopTimeout) return LIBUSB_ERROR_TIMEOUT;
           if (fault != Fault::NoStop) window[0xe3] = 0;
           // A complete event is still in flight at stop.
           if (fault != Fault::MissingTail)
             stream.insert(stream.end(), {0xe3,9,0,0,4,0,5,0,0,0,0,0});
-          sent += 12;
+          if (fault != Fault::PendingEvent) sent += 12;
         }
       } else assert(reg == 10 && v == 1);
     }
@@ -242,8 +267,9 @@ int main() {
   assert(handle && !failed(handle) && get_monitor_speed(handle) == 0);
   assert(close_device(handle) == 0);
   assert(callbacks == 3 && forced_flushes > 0);
-  assert(window[0xed] == 3 && window[0xe6] == 3);
-  assert(window[0x30] == 0xef && window[0x31] == 0x7d && window[0x32] == 3);
+  assert(capture_io == 3 && window[0xe6] == 3);
+  assert(capture_types == 0xef && window[0x31] == 0x7d && window[0x32] == 3);
+  assert(gate_applied && !window[0x30] && !window[0xed] && !window[0xe3]);
   assert(groups[0] == 0xb0088 && groups[1] == 0xa0280 && groups[2] == 0x90007);
   assert(groups[3] == 0 && groups[7] == 0);
   options.speed = UPV_Cap_Speed_Full;
@@ -255,7 +281,16 @@ int main() {
   handle = open_device(options, nullptr, packet);
   assert(handle && get_monitor_speed(handle) == 1 && close_device(handle) == 0);
   assert(callbacks == 2 && window[0xe4] == 0x45 && window[0xe6] == 1);
-  assert(window[0x30] == 0xff && window[0x31] == 0x7f);
+  assert(capture_types == 0xff && window[0x31] == 0x7f);
+  reset(Fault::PendingGroup);
+  handle = open_device(options, nullptr, packet);
+  assert(handle && close_device(handle) == 0 && callbacks == 4);
+  reset(Fault::PendingEvent);
+  handle = open_device(options, nullptr, packet);
+  assert(handle && close_device(handle) == 0 && callbacks == 2);
+  reset(Fault::StopGate);
+  handle = open_device(options, nullptr, packet);
+  assert(handle && close_device(handle) == -1 && !window[0xe3]);
   for (auto f : {Fault::BadFirstOnce, Fault::ConfigTimeoutOnce}) {
     reset(f);
     handle = open_device(options, nullptr, packet);

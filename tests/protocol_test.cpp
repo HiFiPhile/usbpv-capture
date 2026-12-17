@@ -82,6 +82,34 @@ void already_high_speed() {
   require(packets[5].status == UPV_SPD_FULL, "auto must keep tracking speed changes");
 }
 
+void split_interrupt() {
+  // Captured at the HS upstream port of hub 5. Port 2 serves a low-speed
+  // HID device at 15:1. Both halves must stay on the high-speed interface.
+  const Bytes wire{
+    0xa0,8,0,9,0x8f,0x81,2,24,0,0,0,0,
+    0x18,0xbc,6,0x2d,4,0,0x78,5,0x82,0xfe,0,0,
+    0x19,0xd7,6,0x2d,3,0,0x69,0x8f,0xa8,0,0,0,
+    0xa0,8,0,0x99,0x8f,1,3,44,0,0,0,0,
+    0x18,0x1f,0x42,0x2d,4,0,0x78,0x85,0x82,0x26,0,0,
+    0x19,0x39,0x42,0x2d,3,0,0x69,0x8f,0xa8,0,0,0,
+    0x23,0x53,0x42,0x2d,11,0,0xc3,0x55,0x50,0x56,0x33,0x24,2,0,0xa5,0x49,0x8b,0,0,0};
+  for (std::size_t split = 0; split <= wire.size(); ++split) {
+    std::vector<Packet> packets;
+    usbpv::ProtocolParser parser(&packets, receive, UPV_Cap_Speed_Auto);
+    require(parser.feed(wire.data(), split, 1000000000) &&
+            parser.feed(wire.data() + split, wire.size() - split, 1000000000) &&
+            parser.finish() && packets.size() == 5, "split interrupt framing");
+    for (const auto& packet : packets)
+      require(packet.status == UPV_SPD_HIGH, "downstream speed leaked onto HS link");
+    require(packets[2].ns - packets[0].ns == 253384, "split timing changed");
+    require(packets[0].bytes == Bytes{0x78,5,0x82,0xfe} &&
+            packets[2].bytes == Bytes{0x78,0x85,0x82,0x26} &&
+            packets[1].bytes == Bytes{0x69,0x8f,0xa8} && packets[1].bytes == packets[3].bytes &&
+            packets[4].bytes == Bytes{0xc3,0x55,0x50,0x56,0x33,0x24,2,0,0xa5,0x49,0x8b},
+            "split tokens, inner IN or data changed");
+  }
+}
+
 void lengths_and_flags() {
   Bytes wire;
   for (unsigned length = 1; length <= 1050; ++length) {
@@ -151,6 +179,6 @@ void malformed() {
 }
 }  // namespace
 int main() {
-  framing(); already_high_speed(); lengths_and_flags(); clocks(); malformed();
+  framing(); already_high_speed(); split_interrupt(); lengths_and_flags(); clocks(); malformed();
   std::cout << "v3 protocol tests passed\n";
 }

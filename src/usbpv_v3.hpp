@@ -1,5 +1,6 @@
 #pragma once
 #include "usbpv_native.hpp"
+#include <chrono>
 #include <cstddef>
 
 namespace usbpv::native {
@@ -17,6 +18,8 @@ class V3Controller {
  public:
   void configure(const CaptureOptions& options);
   void start();
+  void begin_stop();
+  void check_stop_deadline();
   void stop_capture();
   void stop_fifo();
   bool drained(std::uint32_t received);
@@ -29,5 +32,8 @@ class V3Controller {
   void check_identity();
   void set_filters(const CaptureOptions& options);
   bool automatic_ = false;
+  Byte filter_mode_ = 1;
+  bool stopped_ = false;
+  std::chrono::steady_clock::time_point stop_started_{};
 };
 }  // namespace usbpv::native

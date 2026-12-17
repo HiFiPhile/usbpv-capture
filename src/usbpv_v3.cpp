@@ -81,10 +81,10 @@ void V3Controller::set_filters(const CaptureOptions& options) {
                    8, 0xea, 9, static_cast<Byte>(word >> 16), 8, 0xeb, 9, 0};
     control(0x40, kBatch, 0, 0, data, sizeof(data));
   }
-  const Byte mode = options.accept && !options.filters.empty() ? 3 : 1;
-  write_window(kFilter, mode);
-  write_window(kFilter, mode | 4);
-  if (read_window(kFilter) != mode) throw std::runtime_error("v3 filter did not apply");
+  filter_mode_ = options.accept && !options.filters.empty() ? 3 : 1;
+  write_window(kFilter, filter_mode_);
+  write_window(kFilter, filter_mode_ | 4);
+  if (read_window(kFilter) != filter_mode_) throw std::runtime_error("v3 filter did not apply");
 }
 
 void V3Controller::configure(const CaptureOptions& options) {
@@ -145,25 +145,49 @@ void V3Controller::configure(const CaptureOptions& options) {
 }
 
 void V3Controller::start() {
+  stopped_ = false;
   write_window(kCapture, automatic_ ? 0x11 : 1);
   if (!(read_window(kStatus) & 1)) throw std::runtime_error("v3 capture did not start");
 }
 
+void V3Controller::begin_stop() {
+  // Disabling capture mid-burst can strand complete records in the FPGA.
+  // Block new transactions and IO edges, keeping the stream and reads live.
+  Byte gate[] = {8, 0x30, 9, 0, 8, kFilter, 9, static_cast<Byte>(filter_mode_ | 4),
+                 8, kIoEnable, 9, 0};
+  control(0x40, kBatch, 0, 0, gate, sizeof(gate));
+  stop_started_ = std::chrono::steady_clock::now();
+}
+
+void V3Controller::check_stop_deadline() {
+  using namespace std::chrono_literals;
+  const auto elapsed = std::chrono::steady_clock::now() - stop_started_;
+  // Bus events can keep arriving even with all transaction types disabled.
+  if (!stopped_ && elapsed >= 250ms) stop_capture();
+  if (elapsed >= 2s) throw std::runtime_error("timed out draining v3 capture bytes");
+}
+
 void V3Controller::stop_capture() {
+  if (stopped_) return;
   write_window(kCapture, 0);
   if (read_window(kStatus) & 1) throw std::runtime_error("v3 capture did not stop");
+  stopped_ = true;
 }
 
 void V3Controller::stop_fifo() { command(0x78); }
 
 bool V3Controller::drained(std::uint32_t received) {
-  // The byte counter wraps at 4 GiB. Compare modulo 2^32 after disabling
-  // capture, while pending reads can still deliver the tail.
+  // The byte counter wraps at 4 GiB. Check it both before disabling the
+  // engine and again afterwards, including records emitted by stop itself.
   Byte count[4];
   read_registers(0x38, count, 4, true);
   const std::uint32_t sent = count[0] | (count[1] << 8) | (count[2] << 16) |
                              (std::uint32_t(count[3]) << 24);
   if (received != sent) return false;
+  if (!stopped_) {
+    stop_capture();
+    return false;
+  }
   // Check independent counters even if a loss report could not be delivered.
   read_registers(0x44, count, 4, true);
   if (little24(count) || count[3]) throw std::runtime_error("v3 hardware reported FIFO drops");

@@ -234,10 +234,30 @@ or power-cycle the sniffer. After the first valid record, any framing failure
 ends the capture. Queue loss, oversized/corrupt callbacks, device
 overflow events, malformed native stream records, USB transport failures,
 and file write failures make the command return nonzero. Native shutdown
-disables capture, checks the transmitted byte count and hardware loss
-counters, and reaps pending reads before releasing buffers.
+blocks new transactions and IO edges, drains pending data, disables capture,
+and checks the byte count and hardware loss counters before releasing buffers.
 
 Run `usbpv_capture help` for all options. Address filters accept USB addresses
 0..127, endpoints 0..15, and `*` as a wildcard. Quote wildcard filters in the
 shell, for example `--accept "5:*"`. Up to eight `--accept` or eight `--drop`
 pairs can be sent to the hardware; the two modes cannot be combined.
+
+### Split transactions on a hub's upstream port
+
+On the high-speed side of a hub, use `--speed auto` or `--speed high` even
+when the downstream device runs at full or low speed. For split transactions,
+filter on the **downstream device address and endpoint** in the inner token.
+For example, to see both halves of interrupt IN polls for device 15, EP1,
+including polls with no data, run a short capture with NAKs enabled.
+
+```powershell
+.\build\Release\usbpv_capture.exe capture --speed auto --duration 0.5 --include-nak `
+  --accept 15:1 --output split.pcapng
+```
+
+Replace `15:1` with the current address and endpoint. Filtering on the hub's
+own address selects its own transfers. In Wireshark, `usbll.pid == 0x78`
+shows SPLIT tokens. Inspect `usbll.split_sc` for start (0) or complete (1)
+and clear the display filter to see the inner tokens and responses.
+The default NAK filter can hide a complete-split and leave its start-split
+visible. See the [upstream capture results](../reports/2026-12-17/hub-split.md).

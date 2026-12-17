@@ -116,7 +116,8 @@ explicitly. `output_pending_peak_bytes` counts published pcapng bytes waiting
 for or inside a write and excludes the active producer block.
 
 The main control thread handles ready/stop files and capture limits. Shutdown
-disables hardware capture, drains and joins the reader, stops the queue, then joins
+blocks new transactions and IO edges, drains reads across capture disable,
+joins the reader, stops the queue, then joins
 packet processing and its draining output workers before writing the final
 summary JSON. The diagram shows steady-state data flow; pcapng headers and
 ready/summary JSON are written separately during setup/shutdown.

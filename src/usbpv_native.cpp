@@ -282,18 +282,15 @@ struct Device : V3Controller {
       command_started = true;
       start();
       const auto start_deadline = Clock::now() + std::chrono::seconds(2);
-      auto stop_deadline = Clock::time_point::max();
       std::size_t index = 0;
       while (true) {
         if (stop.load(std::memory_order_acquire) && !stop_sent) {
-          stop_capture();
+          begin_stop();
           stop_sent = true;
-          stop_deadline = Clock::now() + std::chrono::seconds(2);
         }
         if (!parser.started() && Clock::now() > start_deadline)
           throw std::runtime_error("timed out waiting for v3 capture data");
-        if (stop_sent && Clock::now() > stop_deadline)
-          throw std::runtime_error("timed out draining v3 capture bytes");
+        if (stop_sent) check_stop_deadline();
         auto& read = reads[index];
         const DWORD result = WaitForSingleObject(read.ov.hEvent, pending_batch ? 1 : 20);
         if (result == WAIT_TIMEOUT) {
@@ -334,7 +331,7 @@ struct Device : V3Controller {
       catch (const std::exception& ex) { fail(ex.what()); }
       catch (...) { fail("unexpected native batch service exception"); }
     }
-    if (command_started && !stop_sent) {
+    if (command_started) {
       try { stop_capture(); }
       catch (const std::exception& ex) { fail(ex.what()); }
     }
