@@ -5,7 +5,7 @@ pcapng writer, event sidecar, and bounded writer queue form the application
 interface.
 Only CH56x sniffers are supported; older FTDI-based sniffers are unsupported.
 
-## Crash diagnosis
+## Historical SDK crash diagnosis
 
 The bundled x64 `usbpv_lib.dll` uses an unsynchronized `std::list` between its
 USB receive and parsing threads. Its semaphore counts available buffers but
@@ -40,18 +40,18 @@ opened or identified, so a busy sniffer does not block another available one.
 If every probe fails, enumeration reports the first probe error; configuration
 and startup failures on the selected sniffer still fail capture.
 
-Start waits for the device's start marker. Stop waits for the stop marker
-with a two-second deadline, then cancels and reaps every remaining overlapped
-read before freeing buffers or handles. Cancellation alone does not release
+Start verifies capture enable and waits for a complete v3 record. Stop
+verifies disable, drains the byte count reported by the hardware, then
+cancels and reaps remaining reads before freeing buffers or handles. Cancellation alone does not release
 buffer ownership; see Microsoft's [CancelIoEx contract](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex).
-Register and output-pipe transfers have one-second timeouts. Idle stream reads
+Windows sets a one-second timeout for bulk image writes. Idle stream reads
 remain pending and are polled every 20 ms so idle buses do not lose partial
 transfers to periodic read timeouts. While a partial callback batch is pending,
 the reader uses a 1 ms wait and publishes that batch on timeout. Complete
 records are decoded directly from read buffers; split records use the parser's
 fragment buffer. Callback payloads are copied before those read buffers are reused.
 
-Malformed records/checksums, transport failures, missing start/stop markers,
+Malformed records, transport failures, missing startup data, incomplete drains,
 hardware error flags, device overflow, and writer-queue loss cannot produce
 a successful final summary. Parser failures are sticky; the parser does not
 silently search USB payloads for a plausible new boundary.
@@ -76,114 +76,145 @@ The interval is a service target, not a hard timing guarantee under scheduling
 load. Windows retains eight 64 KiB WinUSB reads and its existing policies.
 
 Stream reads have no transfer timeout. Event waits are bounded to 20 ms,
-shortening to 1 ms when a callback batch is pending. Start and stop markers
-retain two-second deadlines. All submitted reads are cancelled and their
+shortening to 1 ms when a callback batch is pending. Startup and drain
+each have a two-second deadline. All submitted reads are cancelled and their
 callbacks reaped before freeing transfers, DMA memory, or the USB handle,
 including partial startup failures. This follows libusb's
 [asynchronous transfer ownership contract](https://libusb.sourceforge.io/api-1.0/group__libusb__asyncio.html).
 
 The `native_linux` CTest suite injects libusb failures without hardware. It
 covers partial submissions, disconnect completions, malformed streams,
-missing start/stop markers, split records, reordered completion callbacks,
+version or readback errors, missing data, split records, reordered completions,
 DMA and fallback buffers, and cleanup ownership. See the
 [Linux load measurements](../reports/2026-09-27/linux-native.md) for hardware
 validation and the limits of the tuning results.
 
-## Recovered wire format
+## V3 control protocol
 
-The protocol was recovered from the bundled SDK and verified against USBPV
-serial `R9GF6P0` (CH56x, USB device revision `0x1701`). The symbol-bearing
-Linux SDK functions `cha_pv_transaction`, `ov_load_bit_data`,
-`USBPV_private::open`, `upv_open_device`, and `USBPV_private::on_byte` provide
-the register, initialization, filter, and stream definitions.
+Both transports use [the shared controller](../../src/usbpv_v3.cpp). Discovery
+checks VID/PID `16c0:05dc`, manufacturer `tusb.org`, product `USB Packet Viewer`,
+revision high byte `17`, and bulk endpoints OUT `01` and IN `81`. The legacy
+WinUSB GUID is `{1D4B2365-4749-48EA-B38A-7C6FDDDD7E26}`.
 
-Identification: VID/PID `16c0:05dc`, manufacturer `tusb.org`, revision high byte
-`0x17`, WinUSB interface GUID `{1D4B2365-4749-48EA-B38A-7C6FDDDD7E26}`.
-Bulk OUT is `0x01`; bulk IN is `0x81`.
-
-Register commands and replies are four bytes: `55 command value checksum`.
-`command` is the address for a write or `address | 80` for a read. Read requests
-set value to zero; the checksum is the sum of the first three bytes modulo 256.
-Both read and write responses are checked for address and checksum, and write
-responses must echo the value.
+The following request and register values are hexadecimal. These operations
+were observed on serial `R9GF6P0`, revision `1701`, with the supplied v3 tool.
 
 | Operation | Encoding |
 | --- | --- |
-| Read FPGA status | Control `C0 75`, value/index 0, two bytes |
-| Read application version | Control `C0 75`, value 0, index 1, four bytes |
-| Begin volatile FPGA configuration | Control `40 73`, value/index 0, no data |
-| Configure FPGA | Bulk OUT bitstream, then poll status low nibble for 3 |
-| Start FIFO application | Control `40 74`, value/index 0, no data |
-| Capture start / stop | `55 01 01 57` / `55 01 00 56`, echoed on IN |
-| Capture speed | Register `08 = 0C | speed` (high 0, full 1, low 2) |
-| Packet filter | Register `1F = ~requested_flags` |
-| Address/endpoint filters | Registers `20..27`, four pairs |
+| Verify application version | Control `C0 75`, index 1, four bytes `D4 09 12 1A` |
+| Stop FIFO | Control `40 78` |
+| Prepare FPGA configuration | Control `40 79` value 2, then `40 73` value `C24F`, index `0900` for this image |
+| Send volatile image | Bulk OUT in 4096-byte chunks with a final short chunk |
+| Poll FPGA ready | Control `C0 75`, index 0, two bytes, low nibble 3 |
+| Start application | Control `40 74`, wait 200 ms, then `40 79` value 1 |
+| Register writes | Control `40 7C`, value 0, address and value pairs |
+| Register reads | Control `40 7C`, value 1, pairs of address with bit 7 set and zero, then `C0 7C` value 0 with matching address echoes |
 
-Initial register writes: `46=10`, `47=17`, `48=11`, `4A=28`; read `64`, then
-write `01=50` if its low bit is set, otherwise `01=A0`; write `00=30`, `49=40`.
-All numbers in this section are hexadecimal unless stated otherwise.
+Register `08` selects a window address, `09` accesses data and `0A=01` enables
+auto-increment. Verify board ID `55`, magic `A5`, window `5A A5 02`, and
+capture module `43 02` before configuration. The FIFO is stopped and the
+capture engine reset before programming the following window registers.
 
-In a filter pair, address/endpoint bit 7 enables the corresponding comparison;
-endpoint bit 6 enables the pair. Endpoint bit 5 selects accept versus drop
-for the table. Wildcards leave comparison bits clear. See `filter_registers`
-and its golden command tests for the empty-table special cases.
-
-| Stream record | Layout |
+| Window | Meaning |
 | --- | --- |
-| Data | `6S`, 24-bit LE ticks, 16-bit LE length, payload, padding |
-| Reset/suspend begin/end | High tag nibble `1/2/3/4`, 24-bit LE ticks |
-| Overflow | `FF`, one status byte, two padding bytes |
-| Stop | `55 01 00 56` |
+| `E2` | Stop `00`, reset `0E`, start fixed `01` or auto `11` |
+| `E3` | Capture enable readback in bit 0 |
+| `E4/E5` | Fixed PHY high/full/low `48/45/46`, write with bit 7 set and poll status before readback |
+| `30/31/32` | Transaction type, response and status masks, default `EF/7D/03` |
+| `E6` | Filter enable bit 0, keep matches bit 1, apply bit 2 |
+| `E7`, `E8..EB` | Group index 0..7, then little-endian condition word |
+| `ED` | IO0 and IO1 input edge enables in bits 0 and 1 |
 
-Data length uses the low 14 bits, bounded to 1..1050 decimal bytes. The entire
-data record, including its six-byte header, is padded to a four-byte boundary.
-Padding is opaque and often nonzero. The low two tag bits encode high/full/low/
-unknown speed as 0/1/2/3; bits 2..3 are hardware error flags. Payload contains
-the original USB PID, bytes, and CRC. Transfers may end anywhere in a record.
+A condition word stores the address in bits 0..6 and endpoint in 7..10.
+Bits 16 and 17 enable each comparison. Bit 19 enables the group. Conditions
+within a group are ANDed and groups are ORed. Without address filters, drop
+mode with empty groups still applies the global SOF and NAK masks.
 
-The 24-bit clock runs at 60 MHz. Wraps are extended before conversion to
-nanoseconds. After a host-observed idle gap longer than one counter period
-(about 280 ms), absolute timing is re-anchored to host time because the number
-of unobserved wraps is ambiguous. Absolute timestamps include transport latency;
-continuous-stream intervals come from the device clock.
-Overflow records carry no ticks: their event timestamp repeats the last timed
-record (or uses host time before the first timed record). They never advance
-the device-clock accumulator or refresh its idle-gap anchor.
+After flushing stale input, restart the FIFO with `40 79` value 1 and queue
+bulk reads before enabling capture. Only stream bytes appear on bulk IN.
+Stop disables capture and checks the received byte count against registers
+`38..3B` modulo 2^32, FIFO drops at `44..47` and SDRAM drops at window
+`F9..FC`. A timeout, hardware loss, or incomplete record fails the capture.
+
+## V3 capture stream
+
+All multi-byte fields are little-endian. Every packet and event has a
+six-byte header containing the tag, 24-bit ticks and 16-bit payload length.
+The header plus payload is padded to a multiple of four bytes. Padding
+is excluded from the raw USB output. Transfer boundaries can occur anywhere.
+
+| Tag | Payload or layout |
+| --- | --- |
+| `A0` | 12-byte transaction header starting with `A0 08 00`. Byte 6 gives packet count 1..7 and bytes 7..8 give total padded packet bytes |
+| Packet inside transaction | Low six tag bits identify packet type. Bits 6 and 7 flag CRC and PID errors. The payload includes the USB PID, data and CRC |
+| `E1` | Eight bytes including a 56-bit clock anchor, normally every 100 ms |
+| `E2` | 56-bit clock, then IO levels in bits 0..1 and changed flags in bits 2..3 |
+| `E3` | Event ID, phase, 16-bit auxiliary value. Speed ID 10 uses the low nibble for old and new two-bit speed codes |
+| `E4` | Overflow reason, 24-bit lost count and four gap diagnostic bytes |
+| `E5` | Drop flags, reserved byte, 32-bit lost packet count and two reserved bytes |
+
+Validate the entire transaction before emitting any packet. A speed event
+selects high (0), full (1) or low (2) for the next packets. The decoder
+tracks changes even while callbacks are being flushed. In auto mode the
+codes also select pcapng interface IDs. For fixed speeds the requested
+speed initializes the decoder and the output uses one interface.
+
+The hardware clock runs at 60 MHz. A short timestamp is extended using the
+nearest 24-bit epoch relative to the preceding timed record. Full clock
+anchors preserve gaps across wraps. The first timed record anchors the
+stream to host time, including USB latency. Untimed loss reports reuse the
+previous timestamp or host time before the first timed record. Sync records
+alone do not generate callbacks or postpone an idle timeout.
 
 ## FPGA image provenance
 
-The native backend reuses the SDK's existing FPGA image, not its executable
-capture engine. `tools/embed-fpga.cmake` verifies the complete source library's
-SHA-256 before extracting `firm_ng` at ELF file offset `0x29260`, length
-`0xABBF5` (703,477 bytes). The generated header is a build artifact. This image
-is loaded into volatile FPGA configuration on each open, as in the vendor SDK;
-application/bootloader flash programming is not implemented.
+The v3 Windows CLI supplied in `3/` reports version 0.1.4 and bundles MCU
+version `2026.12.09.212`. The 639,567-byte [capture image](../../vendor/v3/capture.bin)
+is the concatenated bulk OUT data from its volatile FPGA load. Two separate
+loads on the same board produced the same hash. To verify the image, trace
+only the sniffer's monitor address during a v3 capture-image reload and
+concatenate endpoint `01` payloads between requests `73` and `74`, excluding
+transfer headers and completions.
 
-- Source: `vendor/linux-x64/libusbpv_lib.so`
-- Source SHA-256: `e0a7ecb5b6748fb13dce9acb035ddb3bd45cdbdf07336911f965b3d3d0967a69`
-- Image SHA-256: `04faecd4c1dc95a60b2bc0df32096a0c610a4e84f5d4287382578072dbf1db2a`
+- Vendor `usbpv3-cli.exe` SHA-256 `a4294df733b2fb805f83b6b4f246530bda9567407e5b9be9244f04d98c2c055b`
+- Image SHA-256 `2f695e3cd5277b5a625fe56dac48e7ca736a8fed8eb28be083bc8700fb87e562`
 
-The existing vendor redistribution caveat still applies to this image.
-No vendor DLL/SO needs to accompany a deployed native executable. Linux uses
-the system libusb runtime.
+`tools/embed-fpga.cmake` checks the image digest and generates a build-only
+header. The executable contains no MCU flashing code. The vendor
+redistribution caveat applies. Linux uses the system libusb runtime.
 
 ## Validation
 
-`ctest --test-dir build --output-on-failure` exercises all single split points
-and 1..65-byte chunks of mixed records, maximum payloads, every padding length,
-timer/second wrap, idle re-anchoring, bus events, error flags, malformed lengths,
-unknown tags, checksums, and filter encodings. Assertions remain active in
-Release builds.
+CTest covers split and malformed transactions, packet sizes, padding,
+clock wraps, bus and IO events, and loss handling. The replay test runs the
+CLI against synthetic input and checks triggered output and mixed-speed
+pcapng interfaces. Linux adds mocked libusb faults and register checks.
 
-`tests/hardware_native.py` is an explicit hardware test, not part of CTest.
-With active high-speed traffic, it performs sustained SOF captures, rapid
-restarts with and without SOF, filtered idle shutdown, and packet-count shutdown.
-It checks summaries and independently decodes sustained captures through
-TShark for CRC/PID errors and backwards timestamps. Use a new output directory:
+With ongoing SOF traffic the opt-in hardware runner checks sustained capture,
+rapid restarts, filtering, shutdown and output-open recovery. It also checks
+CRC, PID, timestamp order and interface counts using TShark. Choose a new
+output directory for every run.
 
 ```powershell
-python tests/hardware_native.py --exe build/usbpv_capture.exe --output build/soak
+python tests/hardware_native.py --exe build/Release/usbpv_capture.exe --output build/soak --speed auto --io 3
 ```
+
+### V3 hardware checks on 2026-12-17
+
+The WinUSB run on `R9GF6P0` with `--speed auto --io 3` passed 59 captures
+and saved 101,364 full-speed packets. TShark checked all five 20-second
+SOF runs for interface selection, timestamp order and CRC/PID errors.
+Fixed full-speed capture and wildcard accept/drop filters were also checked.
+
+An earlier run recorded four IO1 transitions with no loss. A separate burst
+of 9,690 IO records produced 22 FPGA overflow reports with reason bit 2 and
+1,924 lost events. The CLI marked that run incomplete, with zero host queue
+drops. IO timestamps agreed with the 60 MHz clock to within one nanosecond.
+Matched triggers and high/low speed changes were tested by replay. The
+libusb transport and fault tests ran on Windows using MinGW. These checks
+do not establish v3 throughput on Linux or on a high-speed bus.
+
+## Historical pre-v3 results
 
 Hardware results on 2026-09-26, serial `R9GF6P0`, ongoing RT1064 high-speed
 ISO audio traffic:

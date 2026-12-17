@@ -22,12 +22,13 @@ endif
 
 all: $(TARGET)
 
-$(TARGET): src/usbpv_capture.cpp src/usbpv_output.cpp src/usbpv_output.hpp src/usbpv_queue.hpp src/usbpv_capture_queue.hpp include/usbpv_lib.h $(NATIVE_SOURCES) $(NATIVE_HEADER) src/usbpv_protocol.hpp src/usbpv_native.hpp src/usbpv_device_scan.hpp
+NATIVE_SOURCES += src/usbpv_v3.cpp
+$(TARGET): src/usbpv_capture.cpp src/usbpv_output.cpp src/usbpv_output.hpp src/usbpv_queue.hpp src/usbpv_capture_queue.hpp include/usbpv_lib.h $(NATIVE_SOURCES) $(NATIVE_HEADER) src/usbpv_protocol.hpp src/usbpv_native.hpp src/usbpv_device_scan.hpp src/usbpv_v3.hpp
 	$(CXX) $(CXXFLAGS) $(NATIVE_CPPFLAGS) -Iinclude -o $@ src/usbpv_capture.cpp src/usbpv_output.cpp $(NATIVE_SOURCES) $(LDLIBS)
 
-build-make/usbpv_fpga.hpp: tools/embed-fpga.cmake vendor/linux-x64/libusbpv_lib.so
+build-make/usbpv_fpga.hpp: tools/embed-fpga.cmake vendor/v3/capture.bin
 	cmake -E make_directory build-make
-	cmake -DINPUT=vendor/linux-x64/libusbpv_lib.so -DOUTPUT=$@ -P tools/embed-fpga.cmake
+	cmake -DINPUT=vendor/v3/capture.bin -DOUTPUT=$@ -P tools/embed-fpga.cmake
 
 # Preserve the vendor's original console sample as an explicit target.
 sample: usbpv_test_lib

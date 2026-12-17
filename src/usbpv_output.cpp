@@ -23,10 +23,10 @@ void le32(char* p, std::uint32_t n) {
 std::size_t packet_block_size(std::size_t length) { return 32 + ((length + 3) & ~std::size_t(3)); }
 void encode_packet_block(char* out, std::uint32_t seconds,
                          std::uint32_t nanoseconds, const void* payload,
-                         std::size_t length) {
+                         std::size_t length, std::uint32_t interface_id) {
   const auto total = static_cast<std::uint32_t>(packet_block_size(length));
   const std::uint64_t stamp = seconds * 1000000000ULL + nanoseconds;
-  le32(out, 6); le32(out + 4, total); le32(out + 8, 0);
+  le32(out, 6); le32(out + 4, total); le32(out + 8, interface_id);
   le32(out + 12, static_cast<std::uint32_t>(stamp >> 32));
   le32(out + 16, static_cast<std::uint32_t>(stamp));
   le32(out + 20, static_cast<std::uint32_t>(length));

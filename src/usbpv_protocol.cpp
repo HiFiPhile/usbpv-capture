@@ -3,136 +3,140 @@
 #include <cstring>
 
 namespace usbpv {
-std::array<std::uint8_t, 4> register_command(std::uint8_t address,
-                                          std::uint8_t value, bool read) {
-  const auto command = static_cast<std::uint8_t>(address | (read ? 0x80 : 0));
-  if (read) value = 0;
-  return {{0x55, command, value, static_cast<std::uint8_t>(0x55 + command + value)}};
+namespace {
+std::size_t padded(std::size_t payload) { return (6 + payload + 3) & ~std::size_t(3); }
+unsigned little16(const std::uint8_t* p) { return p[0] | (p[1] << 8); }
 }
 
-std::array<std::uint8_t, 8> filter_registers(
-    const std::array<std::uint8_t, 8>& pairs, bool accept) {
-  std::array<std::uint8_t, 8> result{};
-  bool enabled = false;
-  for (std::size_t i = 0; i < pairs.size(); i += 2) {
-    if (pairs[i] <= 127) result[i] = 0x80 | pairs[i];
-    if (pairs[i + 1] <= 15) result[i + 1] = 0x80 | pairs[i + 1];
-    if (result[i] || result[i + 1]) {
-      result[i + 1] |= 0x40;
-      enabled = true;
-    }
-  }
-  if (enabled && accept) {
-    for (std::size_t i = 1; i < result.size(); i += 2) result[i] |= 0x20;
-  } else if (!enabled && !accept) {
-    result[1] = 0x20;
-  }
-  return result;
-}
-
-bool ProtocolParser::fail(const std::string& error) {
+bool ProtocolParser::fail(const char* error) {
   error_ = error;
   return false;
 }
 
-void ProtocolParser::emit(std::uint32_t ticks, const void* data, std::size_t size,
-                          long status, std::uint64_t host_ns) {
-  // The wire clock is 24 bits at 60 MHz. After an idle gap longer than a
-  // counter period the number of wraps is unknowable; re-anchor to host time,
-  // as the vendor does. Within continuous traffic all timing is device based.
-  if (!have_time_ || (host_ns > last_host_ns_ &&
-                     host_ns - last_host_ns_ > 279620267ULL)) {
-    epoch_ns_ = std::max(host_ns, last_ns_);
-    extended_ticks_ = 0;
-    have_time_ = true;
-  } else {
-    extended_ticks_ += (ticks - last_ticks_) & 0xffffffU;
+void ProtocolParser::timestamp(std::uint64_t ticks, bool full, std::uint64_t host_ns) {
+  // Sync and IO carry all 56 bits. Packets and bus events carry the low
+  // 24 bits. Sync arrives every 100 ms, within half a 24-bit clock period.
+  if (!full && have_time_) {
+    const auto delta = static_cast<std::int32_t>((ticks - ticks_ + 0x800000) & 0xffffff) - 0x800000;
+    ticks = ticks_ + delta;
   }
-  last_ticks_ = ticks;
-  last_host_ns_ = host_ns;
-  last_ns_ = epoch_ns_ + (extended_ticks_ * 50 + 2) / 3;
-  callback_(context_, static_cast<unsigned long>(last_ns_ / 1000000000ULL),
-            static_cast<unsigned long>(last_ns_ % 1000000000ULL), data,
-            static_cast<unsigned long>(size), status);
+  if (!have_time_) {
+    first_ticks_ = ticks;
+    epoch_ns_ = host_ns;
+    have_time_ = true;
+  }
+  ticks_ = ticks;
+  const auto elapsed = static_cast<std::int64_t>(ticks - first_ticks_);
+  // Convert at 60 MHz without rounding each interval separately.
+  last_ns_ = epoch_ns_ + (elapsed * 50 + (elapsed >= 0 ? 2 : -2)) / 3;
 }
 
-void ProtocolParser::emit_data(const std::uint8_t* record, std::size_t length,
-                              std::uint64_t host_ns) {
-  const auto tag = record[0];
-  const auto ticks = record[1] | (record[2] << 8) | (record[3] << 16);
-  const long speed[] = {UPV_SPD_HIGH, UPV_SPD_FULL, UPV_SPD_LOW, UPV_SPD_Unknown};
-  emit(ticks, record + 6, length, speed[tag & 3] | ((tag << 6) & 0x300), host_ns);
+void ProtocolParser::emit(const std::uint8_t* data, std::size_t size, int status) const {
+  callback_(context_, static_cast<unsigned long>(last_ns_ / 1000000000ULL),
+            static_cast<unsigned long>(last_ns_ % 1000000000ULL), data,
+            static_cast<unsigned long>(size), status | speed_);
+}
+
+std::size_t ProtocolParser::record_size(const std::uint8_t* record) {
+  if (record[0] == 0xa0) {
+    const unsigned count = record[6], bytes = little16(record + 7);
+    if (little16(record + 1) != 8 || !count || count > 7 || bytes % 4 ||
+        bytes < count * 8 || bytes > count * padded(max_packet)) return 0;
+    return 12 + bytes;
+  }
+  if (record[0] < 0xe1 || record[0] > 0xe5) return 0;
+  const unsigned length = record[0] == 0xe3 ? 4 : 8;
+  return little16(record + 4) == length ? padded(length) : 0;
+}
+
+bool ProtocolParser::decode(const std::uint8_t* record, std::size_t size,
+                            std::uint64_t host_ns) {
+  if (record[0] == 0xa0) {
+    std::size_t offset = 12;
+    const unsigned count = record[6];
+    const std::uint8_t* packets[7];
+    for (unsigned i = 0; i < count; ++i) {
+      if (offset + 6 > size) return fail("short v3 packet header");
+      packets[i] = record + offset;
+      const auto length = little16(packets[i] + 4);
+      if (!length || length > max_packet) return fail("invalid v3 packet length");
+      offset += padded(length);
+    }
+    if (offset != size) return fail("v3 transaction length mismatch");
+    for (unsigned i = 0; i < count; ++i) {
+      const auto* packet = packets[i];
+      timestamp(little24(packet + 1), false, host_ns);
+      emit(packet + 6, little16(packet + 4), (packet[0] & 0xc0) << 2);
+    }
+    return true;
+  }
+
+  const auto* data = record + 6;
+  int type;
+  switch (record[0]) {
+    case 0xe1:
+      timestamp(little56(data), true, host_ns);
+      return true;  // Clock maintenance must not keep an idle capture alive.
+    case 0xe2:
+      timestamp(little56(data), true, host_ns);
+      type = kIoEvent;
+      break;
+    case 0xe3:
+      timestamp(little24(record + 1), false, host_ns);
+      type = kBusEvent;
+      if (data[0] == 10) speed_ = packet_speed(data[2]);
+      if (data[0] == 5 && data[1] <= 1) type = data[1] ? UPV_RESET_END : UPV_RESET_BEGIN;
+      if (data[0] == 7 && data[1] <= 1) type = data[1] ? UPV_SUSPEND_END : UPV_SUSPEND_BEGIN;
+      break;
+    default:
+      // Neither loss report has ticks. Do not advance the capture clock.
+      if (!have_time_) last_ns_ = host_ns;
+      type = record[0] == 0xe4 ? UPV_OVERFLOW : kDroppedEvent;
+      break;
+  }
+  emit(data, record[4], type << 4);
+  return true;
 }
 
 bool ProtocolParser::feed(const std::uint8_t* data, std::size_t size,
                           std::uint64_t host_ns) {
   if (!error_.empty()) return false;
-  while (size && !stopped_) {
-    if (!started_) {
-      marker_ = (marker_ << 8) | *data++;
-      --size;
-      if (++startup_bytes_ > 1048576) return fail("capture start marker missing");
-      if (marker_ == 0x55010157) started_ = true;
-      continue;
+  while (size) {
+    const auto* record = used_ ? record_.data() : data;
+    const std::size_t header = record[0] == 0xa0 ? 12 : 6;
+    if (used_ + size < header || (used_ && used_ < header)) {
+      const auto n = std::min(size, header - used_);
+      std::memcpy(record_.data() + used_, data, n);
+      data += n;
+      size -= n;
+      used_ += n;
+      if (used_ < header) break;
+      record = record_.data();
     }
-    // Most data records fit in the current USB transfer. Decode those directly
-    // without the fragment buffer's three incremental copy operations.
-    // The callback consumes/copies payload before feed returns. Split records,
-    // commands, and bus events keep using the existing incremental decoder.
-    if (!used_ && size >= 6 && (data[0] & 0xf0) == 0x60) {
-      const std::size_t length = (data[4] | (data[5] << 8)) & 0x3fff;
-      if (!length || length > 1050) return fail("invalid stream packet length");
-      const std::size_t total = (6 + length + 3) & ~std::size_t(3);
-      if (size >= total) {
-        emit_data(data, length, host_ns);
-        data += total;
-        size -= total;
-        continue;
-      }
-    }
-    const std::size_t count = std::min(size, needed_ - used_);
-    std::memcpy(record_.data() + used_, data, count);
-    used_ += count;
-    data += count;
-    size -= count;
-    if (used_ != needed_) continue;
-    const auto tag = record_[0];
-    if (used_ == 1) {
-      if ((tag & 0xf0) == 0x60) needed_ = 6;
-      else if (tag == 0x55 || tag == 0xff || (tag & 0xf0) == 0x10 ||
-               (tag & 0xf0) == 0x20 || (tag & 0xf0) == 0x30 ||
-               (tag & 0xf0) == 0x40) needed_ = 4;
-      else return fail("unknown stream tag " + std::to_string(tag));
-      continue;
-    }
-    if ((tag & 0xf0) == 0x60) {
-      const std::size_t length = (record_[4] | (record_[5] << 8)) & 0x3fff;
-      if (used_ == 6) {
-        if (!length || length > 1050) return fail("invalid stream packet length");
-        needed_ = (6 + length + 3) & ~std::size_t(3);
-        continue;
-      }
-      emit_data(record_.data(), length, host_ns);
-    } else if (tag == 0x55) {
-      if (static_cast<std::uint8_t>(tag + record_[1] + record_[2]) != record_[3])
-        return fail("invalid stream command checksum");
-      if (record_[1] != 1 || record_[2] != 0)
-        return fail("unexpected stream command");
-      stopped_ = true;
-    } else if (tag == 0xff) {
-      // Overflow records have no device ticks. Reuse the last packet/event
-      // time (host time before the first timed record), without changing any
-      // clock state, including the host-gap anchor used for idle recovery.
-      const auto ns = have_time_ ? last_ns_ : host_ns;
-      callback_(context_, static_cast<unsigned long>(ns / 1000000000ULL),
-                static_cast<unsigned long>(ns % 1000000000ULL), record_.data() + 1, 1, 0xf0);
+    const auto total = record_size(record);
+    if (!total) return fail("invalid v3 stream header");
+    if (used_ || size < total) {
+      const auto n = std::min(size, total - used_);
+      std::memcpy(record_.data() + used_, data, n);
+      data += n;
+      size -= n;
+      used_ += n;
+      if (used_ < total) break;
+      record = record_.data();
+      used_ = 0;
     } else {
-      const auto ticks = record_[1] | (record_[2] << 8) | (record_[3] << 16);
-      emit(ticks, nullptr, 0, tag & 0xf0, host_ns);
+      data += total;
+      size -= total;
     }
-    used_ = 0;
-    needed_ = 1;
+    if (!decode(record, total, host_ns)) return false;
+    started_ = true;
   }
+  return true;
+}
+
+bool ProtocolParser::finish() {
+  if (!error_.empty()) return false;
+  if (used_) return fail("truncated v3 stream record");
   return true;
 }
 }  // namespace usbpv

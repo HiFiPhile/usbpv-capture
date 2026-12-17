@@ -1,7 +1,7 @@
 #include "usbpv_native.hpp"
 #include "usbpv_protocol.hpp"
 #include "usbpv_device_scan.hpp"
-#include "usbpv_fpga.hpp"
+#include "usbpv_v3.hpp"
 #include <libusb.h>
 #include <algorithm>
 #include <array>
@@ -68,7 +68,7 @@ std::vector<std::string> device_paths() {
   return paths;
 }
 
-struct Device {
+struct Device : V3Controller {
   // Each capture has a private event loop. No other thread dispatches callbacks.
   UsbContext context;
   libusb_device_handle* usb = nullptr;
@@ -146,7 +146,8 @@ struct Device {
           if (alt.bAlternateSetting)
             check(libusb_set_interface_alt_setting(usb, claimed_interface, alt.bAlternateSetting),
                   "select sniffer interface");
-          if (usb_string(d.iManufacturer) != "tusb.org")
+          if (usb_string(d.iManufacturer) != "tusb.org" ||
+              usb_string(d.iProduct) != "USB Packet Viewer")
             throw std::runtime_error("native capture requires a tusb.org CH56x USBPV sniffer");
           serial = usb_string(d.iSerialNumber);
           return;
@@ -156,44 +157,20 @@ struct Device {
     }
     throw std::runtime_error("sniffer disconnected during enumeration");
   }
-  void control(unsigned char request, unsigned short index, unsigned char* data,
-               unsigned short size) {
-    const int n = libusb_control_transfer(usb, size ? 0xc0 : 0x40, request, 0,
+  void control(Byte type, Byte request, std::uint16_t value, std::uint16_t index,
+               Byte* data, std::uint16_t size) override {
+    const int n = libusb_control_transfer(usb, type, request, value,
                                           index, data, size, 1000);
     check(n, "CH56x control transfer");
     if (n != size) throw std::runtime_error("short CH56x control transfer");
   }
-  void write(const unsigned char* data, int size) {
+  void write_image(const Byte* data, int size) override {
     int n = 0;
     check(libusb_bulk_transfer(usb, output_pipe, const_cast<unsigned char*>(data),
                               size, &n, 1000), "CH56x bulk write");
     if (n != size) throw std::runtime_error("short CH56x bulk write");
   }
-  unsigned char reg(unsigned char address, unsigned char value, bool read = false) {
-    const auto cmd = register_command(address, value, read);
-    write(cmd.data(), static_cast<int>(cmd.size()));
-    std::array<unsigned char, 4> response{};
-    int received = 0;
-    while (received < static_cast<int>(response.size())) {
-      int n = 0;
-      check(libusb_bulk_transfer(usb, input_pipe, response.data() + received,
-                                static_cast<int>(response.size()) - received, &n, 1000),
-            "read register response");
-      if (!n) throw std::runtime_error("empty register response");
-      received += n;
-    }
-    if (response[0] != 0x55 || response[1] != cmd[1] ||
-        static_cast<unsigned char>(response[0] + response[1] + response[2]) != response[3] ||
-        (!read && response[2] != value))
-      throw std::runtime_error("invalid register response at " + std::to_string(address));
-    return response[2];
-  }
-  void configure(const unsigned char* options) {
-    // Same volatile FPGA image and initialization as the supplied SDK. No
-    // application/bootloader flash programming commands are used here.
-    std::array<unsigned char, 4> version{};
-    control(0x75, 1, version.data(), 4);
-    control(0x73, 0, nullptr, 0);
+  void flush_input() override {
     // The configuration command resets the device FIFO. Drain any old host
     // data before loading the image; a timeout is the expected empty condition.
     std::array<unsigned char, 65536> stale{};
@@ -202,37 +179,13 @@ struct Device {
       int n = 0;
       const int rc = libusb_bulk_transfer(usb, input_pipe, stale.data(),
                                          stale.size(), &n, 10);
-      if (rc == LIBUSB_ERROR_TIMEOUT) break;
-      check(rc, "drain old capture bytes");
+      if (rc == LIBUSB_ERROR_TIMEOUT && !n) break;
+      if (rc != LIBUSB_ERROR_TIMEOUT) check(rc, "drain old capture bytes");
       if (Clock::now() >= deadline) throw std::runtime_error("capture FIFO did not drain");
     }
-    for (std::size_t offset = 0; offset < sizeof(kCh56xFpga); offset += 4096) {
-      write(kCh56xFpga + offset, static_cast<int>(
-          std::min<std::size_t>(4096, sizeof(kCh56xFpga) - offset)));
-    }
-    bool configured = false;
-    for (int i = 0; i < 100; ++i) {
-      unsigned char status[2]{};
-      control(0x75, 0, status, 2);
-      if ((status[0] & 0x0f) == 3) { configured = true; break; }
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    if (!configured) throw std::runtime_error("FPGA configuration did not complete");
-    control(0x74, 0, nullptr, 0);
-    reg(0x46, 0x10); reg(0x47, 0x17); reg(0x48, 0x11); reg(0x4a, 0x28);
-    const unsigned char revision = reg(0x64, 0, true);
-    reg(1, revision & 1 ? 0x50 : 0xa0);
-    reg(0, 0x30); reg(0x49, 0x40);
-    reg(8, 0x0c | options[0]);
-    reg(0x1f, static_cast<unsigned char>(~options[1]));
-    std::array<unsigned char, 8> pairs{};
-    std::copy_n(options + 3, pairs.size(), pairs.begin());
-    const auto filters = filter_registers(pairs, options[2] != 0);
-    for (std::size_t i = 0; i < filters.size(); ++i)
-      reg(static_cast<unsigned char>(0x20 + i), filters[i]);
   }
 
-  void capture(void* callback_context, pfn_packet_handler callback, BatchEnd batch_end) noexcept {
+  void capture(void* callback_context, pfn_packet_handler callback, UPV_CaptureSpeed speed) noexcept {
     struct Read {
       unsigned char* bytes = nullptr;
       std::unique_ptr<unsigned char[]> fallback;
@@ -270,25 +223,24 @@ struct Device {
             }, &read, 0);
         submit(read);
       }
-      ProtocolParser parser(callback_context, callback);
-      const auto start_cmd = register_command(1, 1);
+      ProtocolParser parser(callback_context, callback, speed);
+      std::uint32_t received = 0;
       command_started = true;
-      write(start_cmd.data(), 4);
+      start();
       const auto start_deadline = Clock::now() + std::chrono::seconds(2);
       auto stop_deadline = Clock::time_point::max();
       std::size_t index = 0;
       bool ready_reported = false;
       while (true) {
         if (stop.load(std::memory_order_acquire) && !stop_sent) {
-          const auto cmd = register_command(1, 0);
-          write(cmd.data(), 4);
+          stop_capture();
           stop_sent = true;
           stop_deadline = Clock::now() + std::chrono::seconds(2);
         }
         if (!parser.started() && Clock::now() > start_deadline)
-          throw std::runtime_error("timed out waiting for capture start marker");
+          throw std::runtime_error("timed out waiting for v3 capture data");
         if (stop_sent && Clock::now() > stop_deadline)
-          throw std::runtime_error("timed out waiting for capture stop marker");
+          throw std::runtime_error("timed out draining v3 capture bytes");
         auto& read = (*storage)[index];
         if (!read.complete) {
           // One event dispatch can reap many Linux URBs. Parse them in submission
@@ -298,50 +250,45 @@ struct Device {
           // them together. Keep startup/stop handshakes and USB 2.0 unchanged.
           // This adds a 250 us service target, below the 1 ms callback target;
           // scheduler delays can exceed either target. Buffers stay submitted.
-          if (monitor_speed == 1 && parser.started() && !stop_sent)
+          if (monitor_speed == 1 && ready_reported && !stop_sent)
             std::this_thread::sleep_for(std::chrono::microseconds(250));
           timeval timeout{0, pending_batch ? 1000 : 20000};
           const int rc = libusb_handle_events_timeout(context.value, &timeout);
           if (rc != LIBUSB_ERROR_INTERRUPTED) check(rc, "wait for capture read");
           if (batch_service && pending_batch)
             pending_batch = batch_service(callback_context, !read.complete);
+          if (stop_sent && !read.complete && drained(received)) break;
           continue;
         }
         if (read.transfer->status != LIBUSB_TRANSFER_COMPLETED)
           throw std::runtime_error("capture transfer failed (libusb status " +
                                    std::to_string(read.transfer->status) + ")");
+        received += static_cast<std::uint32_t>(read.transfer->actual_length);
         const bool parsed = parser.feed(read.bytes, read.transfer->actual_length, wall_ns());
-        if (batch_end) batch_end(callback_context);
-        if (batch_service) pending_batch = batch_service(callback_context, !parsed || parser.stopped());
+        if (batch_service) pending_batch = batch_service(callback_context, !parsed);
         if (!parsed) throw std::runtime_error(parser.error());
         if (!ready_reported && parser.started()) {
           std::lock_guard<std::mutex> lock(mutex);
           started = ready_reported = true;
           ready.notify_all();
         }
-        if (parser.stopped()) {
-          if (!stop_sent) throw std::runtime_error("device stopped capture unexpectedly");
-          break;
-        }
         submit(read);
         index = (index + 1) % storage->size();
       }
+      if (!parser.finish()) throw std::runtime_error(parser.error());
     } catch (const std::exception& ex) { fail(ex.what()); }
       catch (...) { fail("unexpected native capture exception"); }
-    if (batch_end) {
-      try { batch_end(callback_context); }
-      catch (const std::exception& ex) { fail(ex.what()); }
-      catch (...) { fail("unexpected native batch flush exception"); }
-    }
     if (batch_service) {
       try { batch_service(callback_context, true); }
       catch (const std::exception& ex) { fail(ex.what()); }
       catch (...) { fail("unexpected native batch service exception"); }
     }
     if (command_started && !stop_sent) {
-      try { const auto cmd = register_command(1, 0); write(cmd.data(), 4); }
+      try { stop_capture(); }
       catch (const std::exception& ex) { fail(ex.what()); }
     }
+    try { stop_fifo(); }
+    catch (const std::exception& ex) { fail(ex.what()); }
     if (storage) {
       for (auto& read : *storage) if (read.pending) libusb_cancel_transfer(read.transfer);
       // Cancellation does not return ownership. Dispatch all callbacks before
@@ -376,27 +323,15 @@ const char* UPV_CALL list_devices() {
   return device_list.c_str();
 }
 
-UPV_HANDLE UPV_CALL open_device(const char* options, int size, void* context,
-                                pfn_packet_handler callback) {
-  return open_device_batched(options, size, context, callback, nullptr);
-}
-
-UPV_HANDLE open_device_batched(const char* options, int size, void* context,
-                                pfn_packet_handler callback, BatchEnd batch_end,
-                                BatchService batch_service) {
+UPV_HANDLE open_device(const CaptureOptions& options, void* context,
+                       pfn_packet_handler callback, BatchService batch_service) {
   last_error.clear();
   try {
-    if (!options || size <= 0 || !callback) throw std::runtime_error("invalid native capture options");
-    const auto* end = static_cast<const char*>(std::memchr(options, 0, size));
-    if (!end || options + size - end != 12 || static_cast<unsigned char>(end[1]) > 2)
-      throw std::runtime_error("native capture needs explicit speed and four filter pairs");
-    const std::string serial(options, end);
-    auto device = detail::find_device<Device>(device_paths(), serial);
-    // Once selected, configuration/startup errors must reach the caller;
-    // they are not failures probing an unrelated interface.
-    device->configure(reinterpret_cast<const unsigned char*>(end + 1));
+    if (options.serial.empty() || !callback) throw std::runtime_error("invalid native capture options");
+    auto device = detail::find_device<Device>(device_paths(), options.serial);
+    device->configure(options);
     device->batch_service = batch_service;
-    device->worker = std::thread(&Device::capture, device.get(), context, callback, batch_end);
+    device->worker = std::thread(&Device::capture, device.get(), context, callback, options.speed);
     std::unique_lock<std::mutex> lock(device->mutex);
     const bool ready = device->ready.wait_for(lock, std::chrono::seconds(4), [&] {
       return device->started || device->broken.load(std::memory_order_acquire);

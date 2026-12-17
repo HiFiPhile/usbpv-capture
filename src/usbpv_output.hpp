@@ -66,6 +66,6 @@ class BufferedOutput {
 std::size_t packet_block_size(std::size_t length);
 void encode_packet_block(char* output, std::uint32_t seconds,
                          std::uint32_t nanoseconds, const void* payload,
-                         std::size_t length);
+                         std::size_t length, std::uint32_t interface_id = 0);
 
 }  // namespace usbpv

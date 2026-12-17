@@ -107,8 +107,27 @@ void timed_publication() {
   require(context.queue.pop_batch(output, 1024) == 259, "timed publication lost records");
   for (unsigned i = 0; i < 259; ++i) require(output[i].nanoseconds == i + 1, "timed publication reordered records");
 }
+void auto_speed_and_io() {
+  usbpv::CaptureContext context(16, UPV_Cap_Speed_Auto, {1, -1});
+  context.accepting = true;
+  const unsigned char ack[] = {0xd2};
+  auto edge = [&](unsigned char bits) {
+    const unsigned char io[] = {0,0,0,0,0,0,0,bits};
+    usbpv::packet_callback(&context, 0, 0, io, sizeof(io), usbpv::kIoEvent << 4);
+  };
+  edge(5);
+  require(!context.triggered && context.counters.before_trigger == 1, "wrong channel triggered");
+  edge(8);
+  require(context.triggered, "IO1 falling should match either edge");
+  for (int speed : {UPV_SPD_Unknown, UPV_SPD_HIGH, UPV_SPD_FULL, UPV_SPD_LOW})
+    usbpv::packet_callback(&context, 0, 0, ack, 1, speed);
+  usbpv::flush_callback_batch(&context);
+  require(context.counters.io_events == 1 && context.counters.data_packets == 3 &&
+          context.counters.speed_mismatches == 1, "auto must reject unknown speeds");
+}
 }  // namespace
 int main() {
   native_batches(); errors_and_full_queue(); callbacks_without_packets(); timed_publication();
+  auto_speed_and_io();
   std::cout << "callback tests passed (partial batches, stop, counters, errors)\n";
 }

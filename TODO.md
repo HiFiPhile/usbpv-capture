@@ -4,7 +4,8 @@ Current scope is native CH56x capture on Windows and Linux. Older FTDI sniffers
 are unsupported. See the [Linux validation report](docs/reports/2026-09-27/linux-native.md)
 for measured load coverage and remaining hardware limits.
 
-- [x] Require an explicit USB capture speed; never select the buggy auto mode.
+- [x] Support v3 hardware auto speed and fixed high, full, and low speeds.
+- [x] Record IO0 and IO1 edges and support capture triggered by an input edge.
 - [x] Disable SOF and NAK capture by default, with explicit opt-in switches.
 - [x] Flush stale callbacks for a bounded interval before declaring capture ready.
 - [x] Keep the capture callback allocation-free with a bounded, preallocated queue.
@@ -21,5 +22,5 @@ for measured load coverage and remaining hardware limits.
 - [x] Validate high-speed USB disk load over a SuperSpeed monitor link on Windows and Linux.
 - [x] Compare Linux CPU using the Windows write/read workload and test NAK-heavy burst recovery.
 - [ ] Extend sustained-load and queue-sizing coverage to other hosts, controllers, and traffic patterns.
-- [ ] Validate physical low/full-speed capture, cable-removal faults, and older CH56x revisions.
-- [ ] Add capture fixtures from real enumeration, bulk, interrupt, and periodic transfers.
+- [ ] Validate physical low-speed capture, cable-removal faults, and older CH56x revisions.
+- [ ] Extend the captured SETUP fixture with bulk, interrupt, and periodic transfers.

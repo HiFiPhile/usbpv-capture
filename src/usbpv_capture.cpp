@@ -45,8 +45,6 @@ constexpr const char* kNativeBackend = "native-libusb";
 
 constexpr std::size_t kMaxPacketBytes = usbpv::kMaxPacketBytes;
 constexpr std::size_t kDefaultQueueCapacity = 16384;
-constexpr std::uint8_t kDefaultFlags = static_cast<std::uint8_t>(
-    UPV_FLAG_ALL & ~(UPV_FLAG_SOF | UPV_FLAG_NAK));
 constexpr std::uint16_t kLinkTypeUsbLow = 293;
 constexpr std::uint16_t kLinkTypeUsbFull = 294;
 constexpr std::uint16_t kLinkTypeUsbHigh = 295;
@@ -160,25 +158,17 @@ std::string native_error() {
   return std::to_string(code) + ": " + (message ? message : "unknown USBPV error");
 }
 
-struct EndpointFilter {
-  std::uint8_t address = UPV_NO_ADDR;
-  std::uint8_t endpoint = UPV_NO_EP;
-};
+using usbpv::native::EndpointFilter;
 
-enum class FilterMode { Accept, Drop };
-
-struct Config {
-  std::string serial;
+struct Config : usbpv::native::CaptureOptions {
+  usbpv::IoTrigger trigger;
+  std::string trigger_name;
   std::string output;
   std::string events;
   std::string summary;
   std::string ready_file;
   std::string stop_file;
   std::string speed_name;
-  UPV_CaptureSpeed speed = UPV_Cap_Speed_High;
-  std::uint8_t flags = kDefaultFlags;
-  FilterMode filter_mode = FilterMode::Accept;
-  std::vector<EndpointFilter> filters;
   std::size_t queue_capacity = kDefaultQueueCapacity;
   std::uint64_t flush_ms = 250;
   double duration_seconds = 30.0;
@@ -220,9 +210,11 @@ void print_help() {
       "USBPV agent capture\n\n"
       "Usage:\n"
       "  usbpv_capture list\n"
-      "  usbpv_capture capture --speed high|full|low --output FILE [options]\n\n"
+      "  usbpv_capture capture --speed auto|high|full|low --output FILE [options]\n\n"
       "Capture options:\n"
       "  --serial SN          Select device; one connected device is auto-selected\n"
+      "  --io MASK            Record IO edges (1 IO0, 2 IO1, 3 both, default 0)\n"
+      "  --trigger-io N:EDGE  Save from IO0 or IO1 edge (e.g. 0:rising, 1:falling, 0:any)\n"
       "  --duration SEC       Stop after SEC (default 30; 0 disables)\n"
       "  --max-packets N      Stop after N queued data packets (0 disables)\n"
       "  --idle-timeout SEC   Stop after no callbacks for SEC (0 disables)\n"
@@ -230,13 +222,13 @@ void print_help() {
       "  --queue-capacity N   Preallocated packet slots (default 16384)\n"
       "  --include-sof        Enable high-volume SOF packets\n"
       "  --include-nak        Enable dangerous, very high-volume NAK packets\n"
-      "  --accept ADDR:EP     Hardware accept filter; repeat up to four times\n"
-      "  --drop ADDR:EP       Hardware drop filter; repeat up to four times\n"
+      "  --accept ADDR:EP     Hardware accept filter; repeat up to eight times\n"
+      "  --drop ADDR:EP       Hardware drop filter; repeat up to eight times\n"
       "  --ready-file PATH    Create after flushing, immediately before capture\n"
       "  --stop-file PATH     Stop when this path appears\n"
       "\n"
       "Outputs FILE, FILE.events.jsonl, and FILE.summary.json must not exist.\n"
-      "All status lines on stdout are JSON. Auto speed is intentionally unsupported.\n";
+      "All status lines on stdout are JSON.\n";
 }
 
 bool take_value(int argc, char** argv, int& index, std::string& value,
@@ -260,13 +252,32 @@ bool parse_capture_args(int argc, char** argv, Config& config, std::string& erro
       if (!take_value(argc, argv, i, value, error)) return false;
       speed_set = true;
       config.speed_name = value;
-      if (value == "high") config.speed = UPV_Cap_Speed_High;
+      if (value == "auto") config.speed = UPV_Cap_Speed_Auto;
+      else if (value == "high") config.speed = UPV_Cap_Speed_High;
       else if (value == "full") config.speed = UPV_Cap_Speed_Full;
       else if (value == "low") config.speed = UPV_Cap_Speed_Low;
       else {
-        error = "--speed must be high, full, or low; auto is unsupported";
+        error = "--speed must be auto, high, full, or low";
         return false;
       }
+    } else if (arg == "--io") {
+      if (!take_value(argc, argv, i, value, error)) return false;
+      std::uint64_t parsed;
+      if (!parse_u64(value, parsed) || parsed > 3) {
+        error = "--io requires a mask from 0 to 3";
+        return false;
+      }
+      config.io_mask = static_cast<std::uint8_t>(parsed);
+    } else if (arg == "--trigger-io") {
+      if (!take_value(argc, argv, i, value, error)) return false;
+      if (value.size() < 3 || (value[0] != '0' && value[0] != '1') || value[1] != ':' ||
+          (value.substr(2) != "rising" && value.substr(2) != "falling" && value.substr(2) != "any")) {
+        error = "--trigger-io requires 0 or 1 followed by :rising, :falling, or :any";
+        return false;
+      }
+      config.trigger_name = value;
+      config.trigger.channel = value[0] - '0';
+      config.trigger.level = value.substr(2) == "any" ? -1 : value.substr(2) == "rising" ? 1 : 0;
     } else if (arg == "--output") {
       if (!take_value(argc, argv, i, config.output, error)) return false;
     } else if (arg == "--serial") {
@@ -316,9 +327,9 @@ bool parse_capture_args(int argc, char** argv, Config& config, std::string& erro
       EndpointFilter filter;
       if (!parse_endpoint_filter(value, filter, error)) return false;
       config.filters.push_back(filter);
-      config.filter_mode = accept_set ? FilterMode::Accept : FilterMode::Drop;
-      if (config.filters.size() > 4) {
-        error = "the USBPV hardware accepts at most four address/endpoint filters";
+      config.accept = accept_set;
+      if (config.filters.size() > 8) {
+        error = "the USBPV hardware accepts at most eight address/endpoint filters";
         return false;
       }
     } else {
@@ -327,13 +338,15 @@ bool parse_capture_args(int argc, char** argv, Config& config, std::string& erro
     }
   }
   if (!speed_set) {
-    error = "--speed high|full|low is required (auto speed is intentionally unavailable)";
+    error = "--speed auto|high|full|low is required";
     return false;
   }
   if (config.output.empty()) {
     error = "--output FILE is required";
     return false;
   }
+  if (config.trigger.channel >= 0)
+    config.io_mask |= static_cast<std::uint8_t>(1 << config.trigger.channel);
   config.events = config.output + ".events.jsonl";
   config.summary = config.output + ".summary.json";
   if (config.duration_seconds == 0.0 && config.max_packets == 0 &&
@@ -347,12 +360,10 @@ bool parse_capture_args(int argc, char** argv, Config& config, std::string& erro
 }
 
 using usbpv::PacketSlot;
-using usbpv::PacketQueue;
 
 using usbpv::Counters;
 using usbpv::CaptureContext;
 using usbpv::steady_now_ns;
-using usbpv::flush_callback_batch;
 using usbpv::service_callback_batch;
 using usbpv::packet_callback;
 
@@ -392,9 +403,15 @@ void put_string_option(std::ostream& out, std::uint16_t type,
   put_option(out, type, value.data(), static_cast<std::uint16_t>(value.size()));
 }
 
+std::uint16_t link_type_for_speed(UPV_CaptureSpeed speed) {
+  if (speed == UPV_Cap_Speed_Low) return kLinkTypeUsbLow;
+  if (speed == UPV_Cap_Speed_Full) return kLinkTypeUsbFull;
+  return kLinkTypeUsbHigh;
+}
+
 class PcapngWriter {
  public:
-  bool open(const std::string& path, std::uint16_t link_type,
+  bool open(const std::string& path, UPV_CaptureSpeed speed,
             const std::string& description, std::string& error) {
     file_.open(path, std::ios::out | std::ios::binary | std::ios::trunc);
     if (!file_) {
@@ -402,7 +419,15 @@ class PcapngWriter {
       return false;
     }
     write_section_header();
-    write_interface(link_type, description);
+    automatic_ = speed == UPV_Cap_Speed_Auto;
+    if (automatic_) {
+      // Interface IDs match the wire speed codes (HS=0, FS=1, LS=2).
+      write_interface(kLinkTypeUsbHigh, description + ", high");
+      write_interface(kLinkTypeUsbFull, description + ", full");
+      write_interface(kLinkTypeUsbLow, description + ", low");
+    } else {
+      write_interface(link_type_for_speed(speed), description);
+    }
     file_.flush();
     if (!file_) {
       error = "cannot write pcapng headers to " + path;
@@ -424,7 +449,8 @@ class PcapngWriter {
     char* record = output_.reserve(usbpv::packet_block_size(packet.length));
     if (!record) return false;
     usbpv::encode_packet_block(record, packet.seconds, packet.nanoseconds,
-                               packet.data.data(), packet.length);
+                               packet.data.data(), packet.length,
+                               automatic_ ? UPV_SPD_HIGH - GetPacketSpeed(packet.status) : 0);
     return true;
   }
 
@@ -476,6 +502,7 @@ class PcapngWriter {
     put_u32(file_, total);
   }
 
+  bool automatic_ = false;
   std::ofstream file_;
   // Destroy/join output before destroying the stream captured by its callbacks.
   usbpv::BufferedOutput output_;
@@ -488,6 +515,8 @@ const char* event_name(int type) {
     case UPV_SUSPEND_BEGIN: return "suspend_begin";
     case UPV_SUSPEND_END: return "suspend_end";
     case UPV_OVERFLOW: return "overflow";
+    case usbpv::kIoEvent: return "io";
+    case usbpv::kDroppedEvent: return "dropped";
     default: return "unknown";
   }
 }
@@ -499,6 +528,42 @@ const char* packet_speed_name(int speed) {
     case UPV_SPD_HIGH: return "high";
     default: return "unknown";
   }
+}
+
+std::string event_json(const PacketSlot& packet) {
+  const int type = GetPacketType(packet.status);
+  const auto* data = packet.data.data();
+  const char* name = event_name(type);
+  if (type == usbpv::kBusEvent) {
+    constexpr const char* names[] = {"unknown", "vbus", "id", "rxerror", "host_disconnect",
+                                     "reset", "disconnect", "suspend", "resume", "chirp", "speed"};
+    if (data[0] <= 10) name = names[data[0]];
+  }
+  std::ostringstream line;
+  line << "{\"event\":\"" << (type == usbpv::kIoEvent ? "io_event" : "bus_event")
+       << "\",\"type\":\"" << name << "\",\"type_id\":" << type
+       << ",\"seconds\":" << packet.seconds << ",\"nanoseconds\":" << packet.nanoseconds
+       << ",\"speed\":\"" << packet_speed_name(GetPacketSpeed(packet.status)) << "\"";
+  if (type == usbpv::kIoEvent) {
+    const auto bits = data[7];
+    line << ",\"ticks\":" << usbpv::little56(data)
+         << ",\"levels\":[" << (bits & 1) << ',' << ((bits >> 1) & 1) << ']'
+         << ",\"changed\":[" << std::boolalpha << bool(bits & 4) << ',' << bool(bits & 8) << ']';
+  } else if (type == UPV_OVERFLOW) {
+    line << ",\"reason\":" << unsigned(data[0]) << ",\"lost\":" << usbpv::little24(data + 1)
+         << ",\"gap\":[" << unsigned(data[4]) << ',' << unsigned(data[5]) << ','
+         << unsigned(data[6]) << ',' << unsigned(data[7]) << ']';
+  } else if (type == usbpv::kDroppedEvent) {
+    line << ",\"flags\":" << unsigned(data[0]) << ",\"packets\":"
+         << (usbpv::little24(data + 2) | (std::uint32_t(data[5]) << 24));
+  } else {
+    line << ",\"id\":" << unsigned(data[0]) << ",\"phase\":" << unsigned(data[1])
+         << ",\"aux\":" << (data[2] | (data[3] << 8));
+    if (data[0] == 10)
+      line << ",\"previous_speed\":\"" << packet_speed_name(usbpv::packet_speed(data[2] >> 2)) << "\"";
+  }
+  line << "}\n";
+  return line.str();
 }
 
 struct WriterState {
@@ -545,14 +610,7 @@ void writer_thread(CaptureContext& context, PcapngWriter& pcap,
           break;
         }
       } else {
-        std::ostringstream line;
-        line << "{\"event\":\"bus_event\",\"type\":\""
-               << event_name(type) << "\",\"type_id\":" << type
-               << ",\"seconds\":" << packet.seconds
-               << ",\"nanoseconds\":" << packet.nanoseconds
-               << ",\"speed\":\"" << packet_speed_name(GetPacketSpeed(packet.status))
-               << "\"}\n";
-        const std::string text = line.str();
+        const std::string text = event_json(packet);
         char* output = event_output.reserve(text.size());
         if (!output) {
           set_writer_error(state, "events: " + event_output.error());
@@ -583,31 +641,6 @@ void writer_thread(CaptureContext& context, PcapngWriter& pcap,
   context.counters.output_pending_peak_bytes.store(pcap.peak_pending_bytes(), std::memory_order_relaxed);
 }
 
-std::uint16_t link_type_for_speed(UPV_CaptureSpeed speed) {
-  if (speed == UPV_Cap_Speed_Low) return kLinkTypeUsbLow;
-  if (speed == UPV_Cap_Speed_Full) return kLinkTypeUsbFull;
-  return kLinkTypeUsbHigh;
-}
-
-std::vector<char> make_open_options(const Config& config) {
-  std::vector<char> options(config.serial.begin(), config.serial.end());
-  options.push_back('\0');
-  options.push_back(static_cast<char>(config.speed));
-  options.push_back(static_cast<char>(config.flags));
-  options.push_back(static_cast<char>(config.filter_mode == FilterMode::Accept
-                                          ? UPV_FILTER_ACCEPT
-                                          : UPV_FILTER_DROP));
-  for (const EndpointFilter& filter : config.filters) {
-    options.push_back(static_cast<char>(filter.address));
-    options.push_back(static_cast<char>(filter.endpoint));
-  }
-  while (options.size() < config.serial.size() + 1 + 3 + 8) {
-    options.push_back(static_cast<char>(UPV_NO_ADDR));
-    options.push_back(static_cast<char>(UPV_NO_EP));
-  }
-  return options;
-}
-
 std::string hex_flags(std::uint8_t flags) {
   std::ostringstream out;
   out << "0x" << std::uppercase << std::hex << std::setw(2) << std::setfill('0')
@@ -626,7 +659,12 @@ std::string make_status_json(const char* event, const Config& config,
       << json_escape(reason) << "\",\"backend\":\""
       << kNativeBackend
       << "\",\"serial\":\"" << json_escape(config.serial)
-      << "\",\"speed\":\"" << config.speed_name << "\",\"filter_mask\":\""
+      << "\",\"speed\":\"" << config.speed_name << "\",\"io_mask\":" << unsigned(config.io_mask)
+      << ",\"current_speed\":\"" << packet_speed_name(context.current_speed.load()) << "\""
+      << ",\"trigger_io\":\"" << config.trigger_name << "\""
+      << ",\"triggered\":" << (context.triggered ? "true" : "false")
+      << ",\"before_trigger\":" << c.before_trigger.load()
+      << ",\"filter_mask\":\""
       << hex_flags(config.flags) << "\",\"output\":\"" << json_escape(config.output)
       << "\",\"events_file\":\"" << json_escape(config.events)
       << "\",\"summary_file\":\"" << json_escape(config.summary)
@@ -635,8 +673,15 @@ std::string make_status_json(const char* event, const Config& config,
       << ",\"flushed_callbacks\":" << c.flushed.load()
       << ",\"packets\":" << c.data_packets.load()
       << ",\"bytes\":" << c.data_bytes.load()
+      << ",\"high_packets\":" << c.speed_packets[UPV_SPD_HIGH].load()
+      << ",\"full_packets\":" << c.speed_packets[UPV_SPD_FULL].load()
+      << ",\"low_packets\":" << c.speed_packets[UPV_SPD_LOW].load()
+      << ",\"io_events\":" << c.io_events.load()
+      << ",\"dropped_reports\":" << c.dropped_reports.load()
+      << ",\"device_dropped_packets\":" << c.device_dropped_packets.load()
       << ",\"bus_events\":" << c.bus_events.load()
       << ",\"device_overflows\":" << c.device_overflows.load()
+      << ",\"device_lost_events\":" << c.device_lost_events.load()
       << ",\"queue_dropped\":" << c.queue_dropped.load()
       << ",\"invalid_dropped\":" << c.invalid_dropped.load()
       << ",\"speed_mismatches\":" << c.speed_mismatches.load()
@@ -712,14 +757,11 @@ int run_capture(int argc, char** argv) {
   }
   if (!select_device(config, error)) return emit_error("device_selection", error, 4);
 
-  CaptureContext context(config.queue_capacity, config.speed);
-  const std::vector<char> options = make_open_options(config);
-  UPV_HANDLE device = usbpv::native::open_device_batched(
-      options.data(), static_cast<int>(options.size()), &context,
-      packet_callback, nullptr, service_callback_batch);
+  CaptureContext context(config.queue_capacity, config.speed, config.trigger);
+  UPV_HANDLE device = usbpv::native::open_device(config, &context, packet_callback,
+                                                  service_callback_batch);
   if (!device) {
-    return emit_error("device_open", native_error() +
-                                         "; power-cycle the sniffer if stale NAK traffic jammed it",
+    return emit_error("device_open", native_error(),
                       5);
   }
 
@@ -734,9 +776,9 @@ int run_capture(int argc, char** argv) {
   }
 
   PcapngWriter pcap;
-  const std::string description = "USBPV serial " + config.serial + ", explicit " +
+  const std::string description = "USBPV serial " + config.serial + ", " +
                                   config.speed_name + " speed, flags " + hex_flags(config.flags);
-  if (!pcap.open(config.output, link_type_for_speed(config.speed), description, error)) {
+  if (!pcap.open(config.output, config.speed, description, error)) {
     usbpv::native::close_device(device);
     return emit_error("output_open", error, 6);
   }
@@ -757,7 +799,10 @@ int run_capture(int argc, char** argv) {
   ready << "{\"event\":\"ready\",\"backend\":\""
         << kNativeBackend
         << "\",\"serial\":\"" << json_escape(config.serial)
-        << "\",\"speed\":\"" << config.speed_name << "\",\"filter_mask\":\""
+        << "\",\"speed\":\"" << config.speed_name << "\",\"io_mask\":" << unsigned(config.io_mask)
+        << ",\"current_speed\":\"" << packet_speed_name(context.current_speed.load()) << "\""
+        << ",\"trigger_io\":\"" << config.trigger_name << "\""
+        << ",\"filter_mask\":\""
         << hex_flags(config.flags) << "\",\"output\":\"" << json_escape(config.output)
         << "\",\"events_file\":\"" << json_escape(config.events)
         << "\",\"summary_file\":\"" << json_escape(config.summary)
@@ -816,7 +861,7 @@ int run_capture(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
 
-  context.accepting.store(false, std::memory_order_release);
+  // Accept the device tail while stop drains outstanding transfers.
   const int close_result = usbpv::native::close_device(device);
   context.queue.stop();
   writer.join();
@@ -828,6 +873,7 @@ int run_capture(int argc, char** argv) {
                   context.counters.queue_dropped.load() == 0 &&
                   context.counters.invalid_dropped.load() == 0 &&
                   context.counters.device_overflows.load() == 0 &&
+                  context.counters.dropped_reports.load() == 0 &&
                   context.counters.speed_mismatches.load() == 0;
   if (close_result != 0) reason = "device_close_error: " + native_error();
   if (writer_state.failed.load()) {
@@ -835,6 +881,9 @@ int run_capture(int argc, char** argv) {
     reason = writer_state.error.empty() ? "writer_error" : writer_state.error;
   } else if (!complete && close_result == 0) {
     reason += "_with_loss";
+  } else if (complete && config.trigger.channel >= 0 && !context.triggered) {
+    complete = false;
+    reason = "trigger_not_seen";
   }
   std::string summary = make_status_json("complete", config, context, reason,
                                          complete, elapsed);

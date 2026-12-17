@@ -2,7 +2,7 @@
 #include "usbpv_native.hpp"
 #include "usbpv_protocol.hpp"
 #include "usbpv_device_scan.hpp"
-#include "usbpv_fpga.hpp"
+#include "usbpv_v3.hpp"
 #include <windows.h>
 #include <setupapi.h>
 #include <cfgmgr32.h>
@@ -124,7 +124,7 @@ std::vector<std::string> device_paths() {
   return result;
 }
 
-struct Device {
+struct Device : V3Controller {
   HANDLE file = INVALID_HANDLE_VALUE;
   WINUSB_INTERFACE_HANDLE usb = nullptr;
   int monitor_speed = 0;
@@ -180,7 +180,8 @@ struct Device {
     check(WinUsb_GetDescriptor(usb, USB_DEVICE_DESCRIPTOR_TYPE, 0, 0,
               reinterpret_cast<PUCHAR>(&desc), sizeof(desc), &n), "read USB descriptor");
     if (n != sizeof(desc) || desc.idVendor != 0x16c0 || desc.idProduct != 0x05dc ||
-        (desc.bcdDevice & 0xff00) != 0x1700 || usb_string(desc.iManufacturer) != "tusb.org")
+        (desc.bcdDevice & 0xff00) != 0x1700 || usb_string(desc.iManufacturer) != "tusb.org" ||
+        usb_string(desc.iProduct) != "USB Packet Viewer")
       throw std::runtime_error("native capture requires a tusb.org CH56x USBPV sniffer");
     serial = usb_string(desc.iSerialNumber);
     USB_INTERFACE_DESCRIPTOR iface{};
@@ -203,9 +204,11 @@ struct Device {
     check(WinUsb_SetPipePolicy(usb, input_pipe, PIPE_TRANSFER_TIMEOUT,
                               sizeof(timeout), &timeout), "set register timeout");
   }
-  void control(UCHAR request, USHORT index, UCHAR* data, USHORT size) {
+  void control(Byte type, Byte request, std::uint16_t value, std::uint16_t index,
+               Byte* data, std::uint16_t size) override {
     WINUSB_SETUP_PACKET setup{};
-    setup.RequestType = size ? 0xc0 : 0x40;
+    setup.RequestType = type;
+    setup.Value = value;
     setup.Request = request;
     setup.Index = index;
     setup.Length = size;
@@ -214,65 +217,34 @@ struct Device {
           "CH56x control transfer");
     if (transferred != size) throw std::runtime_error("short CH56x control transfer");
   }
-  void write(const UCHAR* data, ULONG size) {
+  void write_image(const Byte* data, int length) override {
+    const auto size = static_cast<ULONG>(length);
     ULONG n = 0;
     check(WinUsb_WritePipe(usb, output_pipe, const_cast<PUCHAR>(data), size, &n, nullptr),
           "CH56x bulk write");
     if (n != size) throw std::runtime_error("short CH56x bulk write");
   }
-  UCHAR reg(UCHAR address, UCHAR value, bool read = false) {
-    const auto cmd = register_command(address, value, read);
-    write(cmd.data(), static_cast<ULONG>(cmd.size()));
-    std::array<UCHAR, 4> response{};
-    ULONG received = 0;
-    while (received < response.size()) {
-      ULONG n = 0;
-      check(WinUsb_ReadPipe(usb, input_pipe, response.data() + received,
-                            static_cast<ULONG>(response.size()) - received, &n, nullptr),
-            "read register response");
-      if (!n) throw std::runtime_error("empty register response");
-      received += n;
-    }
-    if (response[0] != 0x55 || response[1] != cmd[1] ||
-        static_cast<UCHAR>(response[0] + response[1] + response[2]) != response[3] ||
-        (!read && response[2] != value))
-      throw std::runtime_error("invalid register response at " + std::to_string(address));
-    return response[2];
-  }
-  void configure(const unsigned char* options) {
-    // Same volatile FPGA image and initialization as the supplied SDK. No
-    // application/bootloader flash programming commands are used here.
-    std::array<UCHAR, 4> version{};
-    control(0x75, 1, version.data(), 4);
-    control(0x73, 0, nullptr, 0);
+  void flush_input() override {
     check(WinUsb_FlushPipe(usb, input_pipe), "flush old capture bytes");
-    for (std::size_t offset = 0; offset < sizeof(kCh56xFpga); offset += 4096) {
-      write(kCh56xFpga + offset, static_cast<ULONG>(
-          std::min<std::size_t>(4096, sizeof(kCh56xFpga) - offset)));
-    }
-    bool configured = false;
-    for (int i = 0; i < 100; ++i) {
-      UCHAR status[2]{};
-      control(0x75, 0, status, 2);
-      if ((status[0] & 0x0f) == 3) { configured = true; break; }
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    if (!configured) throw std::runtime_error("FPGA configuration did not complete");
-    control(0x74, 0, nullptr, 0);
-    reg(0x46, 0x10); reg(0x47, 0x17); reg(0x48, 0x11); reg(0x4a, 0x28);
-    const UCHAR revision = reg(0x64, 0, true);
-    reg(1, revision & 1 ? 0x50 : 0xa0);
-    reg(0, 0x30); reg(0x49, 0x40);
-    reg(8, 0x0c | options[0]);
-    reg(0x1f, static_cast<UCHAR>(~options[1]));
-    std::array<UCHAR, 8> pairs{};
-    std::copy_n(options + 3, pairs.size(), pairs.begin());
-    const auto filters = filter_registers(pairs, options[2] != 0);
-    for (std::size_t i = 0; i < filters.size(); ++i)
-      reg(static_cast<UCHAR>(0x20 + i), filters[i]);
+    // FlushPipe discards WinUSB's cached data. A bounded read also drains
+    // bytes still pending at the endpoint before queuing the capture ring.
+    ULONG timeout = 10;
+    check(WinUsb_SetPipePolicy(usb, input_pipe, PIPE_TRANSFER_TIMEOUT,
+                              sizeof(timeout), &timeout), "set drain timeout");
+    std::array<Byte, 16384> stale{};
+    const auto deadline = Clock::now() + std::chrono::seconds(1);
+    do {
+      ULONG n = 0;
+      if (!WinUsb_ReadPipe(usb, input_pipe, stale.data(), static_cast<ULONG>(stale.size()),
+                           &n, nullptr)) {
+        if (GetLastError() == ERROR_SEM_TIMEOUT) return;
+        throw std::runtime_error(windows_error("drain old capture bytes"));
+      }
+    } while (Clock::now() < deadline);
+    throw std::runtime_error("capture FIFO did not drain");
   }
 
-  void capture(void* context, pfn_packet_handler callback, BatchEnd batch_end) noexcept {
+  void capture(void* context, pfn_packet_handler callback, UPV_CaptureSpeed speed) noexcept {
     // Stable addresses for OVERLAPPED and buffers until every completion has
     // been collected. This thread alone owns all transfers and the parser.
     struct Read {
@@ -302,28 +274,28 @@ struct Device {
         if (!read.ov.hEvent) throw std::runtime_error(windows_error("create read event"));
         submit(read);
       }
-      ProtocolParser parser(context, callback);
-      const auto start_cmd = register_command(1, 1);
+      ProtocolParser parser(context, callback, speed);
+      std::uint32_t received = 0;
       command_started = true;
-      write(start_cmd.data(), 4);
+      start();
       const auto start_deadline = Clock::now() + std::chrono::seconds(2);
       auto stop_deadline = Clock::time_point::max();
       std::size_t index = 0;
       while (true) {
         if (stop.load(std::memory_order_acquire) && !stop_sent) {
-          const auto cmd = register_command(1, 0);
-          write(cmd.data(), 4);
+          stop_capture();
           stop_sent = true;
           stop_deadline = Clock::now() + std::chrono::seconds(2);
         }
         if (!parser.started() && Clock::now() > start_deadline)
-          throw std::runtime_error("timed out waiting for capture start marker");
+          throw std::runtime_error("timed out waiting for v3 capture data");
         if (stop_sent && Clock::now() > stop_deadline)
-          throw std::runtime_error("timed out waiting for capture stop marker");
+          throw std::runtime_error("timed out draining v3 capture bytes");
         auto& read = reads[index];
         const DWORD result = WaitForSingleObject(read.ov.hEvent, pending_batch ? 1 : 20);
         if (result == WAIT_TIMEOUT) {
           if (batch_service && pending_batch) pending_batch = batch_service(context, true);
+          if (stop_sent && drained(received)) break;
           continue;
         }
         if (result != WAIT_OBJECT_0) throw std::runtime_error(windows_error("wait for capture read"));
@@ -331,9 +303,9 @@ struct Device {
         const BOOL ok = WinUsb_GetOverlappedResult(usb, &read.ov, &n, FALSE);
         read.pending = false;
         check(ok, "complete capture read");
+        received += n;
         const bool parsed = parser.feed(read.bytes.data(), n, wall_ns());
-        if (batch_end) batch_end(context);
-        if (batch_service) pending_batch = batch_service(context, !parsed || parser.stopped());
+        if (batch_service) pending_batch = batch_service(context, !parsed);
         if (!parsed)
           throw std::runtime_error(parser.error());
         if (!ready_reported && parser.started()) {
@@ -342,34 +314,27 @@ struct Device {
           ready_reported = true;
           ready.notify_all();
         }
-        if (parser.stopped()) {
-          if (!stop_sent) throw std::runtime_error("device stopped capture unexpectedly");
-          break;
-        }
         submit(read);
         index = (index + 1) % reads.size();
       }
+      if (!parser.finish()) throw std::runtime_error(parser.error());
     } catch (const std::exception& ex) {
       fail(ex.what());
     } catch (...) {
       fail("unexpected native capture exception");
     }
-    // Also publish a partial callback batch if parsing/setup threw. The normal
-    // per-transfer flush makes this a no-op on a clean stop.
-    if (batch_end) {
-      try { batch_end(context); }
-      catch (const std::exception& ex) { fail(ex.what()); }
-      catch (...) { fail("unexpected native batch flush exception"); }
-    }
+    // Publish a partial callback batch even if parsing/setup threw.
     if (batch_service) {
       try { batch_service(context, true); }
       catch (const std::exception& ex) { fail(ex.what()); }
       catch (...) { fail("unexpected native batch service exception"); }
     }
     if (command_started && !stop_sent) {
-      try { const auto cmd = register_command(1, 0); write(cmd.data(), 4); }
+      try { stop_capture(); }
       catch (const std::exception& ex) { fail(ex.what()); }
     }
+    try { stop_fifo(); }
+    catch (const std::exception& ex) { fail(ex.what()); }
     // Cancellation is a request, not completion. Always reap before freeing
     // buffers/events/WinUSB, including partially submitted startup failures.
     for (auto& read : reads) if (read.pending) CancelIoEx(file, &read.ov);
@@ -397,27 +362,15 @@ const char* UPV_CALL list_devices() {
   return device_list.c_str();
 }
 
-UPV_HANDLE UPV_CALL open_device(const char* options, int size, void* context,
-                                pfn_packet_handler callback) {
-  return open_device_batched(options, size, context, callback, nullptr);
-}
-
-UPV_HANDLE open_device_batched(const char* options, int size, void* context,
-                                pfn_packet_handler callback, BatchEnd batch_end,
-                                BatchService batch_service) {
+UPV_HANDLE open_device(const CaptureOptions& options, void* context,
+                       pfn_packet_handler callback, BatchService batch_service) {
   last_error.clear();
   try {
-    if (!options || size <= 0 || !callback) throw std::runtime_error("invalid native capture options");
-    const auto* end = static_cast<const char*>(std::memchr(options, 0, size));
-    if (!end || options + size - end != 12 || static_cast<unsigned char>(end[1]) > 2)
-      throw std::runtime_error("native capture needs explicit speed and four filter pairs");
-    const std::string serial(options, end);
-    auto device = detail::find_device<Device>(device_paths(), serial);
-    // Once selected, configuration/startup errors must reach the caller;
-    // they are not failures probing an unrelated interface.
-    device->configure(reinterpret_cast<const unsigned char*>(end + 1));
+    if (options.serial.empty() || !callback) throw std::runtime_error("invalid native capture options");
+    auto device = detail::find_device<Device>(device_paths(), options.serial);
+    device->configure(options);
     device->batch_service = batch_service;
-    device->worker = std::thread(&Device::capture, device.get(), context, callback, batch_end);
+    device->worker = std::thread(&Device::capture, device.get(), context, callback, options.speed);
     std::unique_lock<std::mutex> lock(device->mutex);
     const bool ready = device->ready.wait_for(lock, std::chrono::seconds(4), [&] {
       return device->started || device->broken.load(std::memory_order_acquire);

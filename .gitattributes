@@ -17,5 +17,6 @@ Makefile text eol=lf
 *.dll binary
 *.so binary
 *.exe binary
+*.bin binary
 *.pcap binary
 *.pcapng binary

@@ -4,13 +4,15 @@ A command-line USB packet capture tool for CH56x-based USBPV sniffers on
 Windows and Linux. It writes Wireshark/TShark-readable pcapng, bus-event JSONL,
 and machine-readable capture status for embedded USB debugging and automation.
 
-Capture uses native WinUSB on Windows and libusb on Linux. Select the captured
-bus speed explicitly: low (1.5 Mb/s), full (12 Mb/s), or high (480 Mb/s).
-The sniffer's monitor connection to the computer can use SuperSpeed; this does
-not enable capture of SuperSpeed bus traffic. SOF and NAK capture are disabled
-by default.
+Use `--speed auto` for hardware detection or select `low` (1.5 Mb/s), `full`
+(12 Mb/s), or `high` (480 Mb/s). The sniffer's SuperSpeed monitor link carries
+USB 2.0 captures to the computer. SOF and NAK capture are disabled by default.
 
-Only CH56x sniffers are supported; older FTDI sniffers are unsupported.
+**Firmware requirement.** This version uses the USBPV v3 capture image on
+CH56x boards with MCU firmware `2026.12.09.212`. It loads the FPGA on each
+open and never writes MCU flash. Check the [setup guide](docs/guides/agent-capture.md#v3-firmware)
+if you are upgrading from the older SDK or the vendor service has the board open.
+Older FTDI sniffers are unsupported.
 
 ## Quick start
 
@@ -26,7 +28,7 @@ cmake --build build-linux -j
 ctest --test-dir build-linux --output-on-failure
 mkdir -p captures
 ./build-linux/usbpv_capture list
-./build-linux/usbpv_capture capture --speed high --duration 20 \
+./build-linux/usbpv_capture capture --speed auto --duration 20 \
   --output captures/run.pcapng
 ```
 
@@ -45,12 +47,24 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 New-Item -ItemType Directory -Force captures | Out-Null
 .\build\Release\usbpv_capture.exe list
-.\build\Release\usbpv_capture.exe capture --speed high --duration 20 --output captures\run.pcapng
+.\build\Release\usbpv_capture.exe capture --speed auto --duration 20 --output captures\run.pcapng
 ```
 
 For a MinGW single-configuration build, configure with
 `-G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release` and use
 `build/usbpv_capture.exe` as the executable path.
+
+### IO edges and triggering
+
+Add `--io 3` to record both input channels alongside USB traffic. To save
+traffic starting at the first rising edge on IO0, run
+
+```sh
+usbpv_capture capture --speed auto --trigger-io 0:rising --duration 20 --output captures/edge.pcapng
+```
+
+The [IO guide](docs/guides/agent-capture.md#io-edges-and-triggering) covers
+channel masks, timing, and how to detect a missed trigger.
 
 ### Capture results
 
@@ -61,7 +75,7 @@ multiple sniffers are connected.
 | File | Contents |
 | --- | --- |
 | `run.pcapng` | Captured USB packets for Wireshark/TShark |
-| `run.pcapng.events.jsonl` | Reset, suspend, and overflow events |
+| `run.pcapng.events.jsonl` | Bus and speed changes, IO edges, and loss reports |
 | `run.pcapng.summary.json` | Completion status, stop reason, and counters |
 
 Check both the process exit code and the final summary's `complete` field.
@@ -89,7 +103,7 @@ for capacities and ownership.
 
 CMake installation contains the capture executable only. Windows uses WinUSB;
 Linux requires the system libusb runtime and USB permissions. Both builds
-extract and embed the volatile FPGA image from the bundled SDK as data.
+verify and embed the volatile FPGA image from `vendor/v3/capture.bin`.
 No vendor capture DLL/SO is loaded or deployed.
 
 ```text
@@ -109,6 +123,6 @@ The [TODO](TODO.md) tracks remaining validation, and the
 [diagnostic tools guide](tools/diagnostics/README.md) explains how to reproduce
 storage-load and CPU measurements.
 
-The binary SDK components are vendor-provided; no upstream license file was
-included in the supplied SDK, so verify redistribution terms before publishing
-this repository.
+The SDK binaries and FPGA image are vendor-provided. Verify redistribution
+terms before publishing this repository. No upstream license accompanied
+the supplied binaries.

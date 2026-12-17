@@ -7,43 +7,49 @@
 #include <string>
 
 namespace usbpv {
+// Additional native callback types in the vendor status type nibble.
+constexpr int kIoEvent = 5;
+constexpr int kBusEvent = 6;
+constexpr int kDroppedEvent = 7;
 
-std::array<std::uint8_t, 4> register_command(std::uint8_t address,
-                                          std::uint8_t value, bool read = false);
-std::array<std::uint8_t, 8> filter_registers(
-    const std::array<std::uint8_t, 8>& pairs, bool accept);
+inline int packet_speed(unsigned speed) {
+  constexpr int speeds[] = {UPV_SPD_HIGH, UPV_SPD_FULL, UPV_SPD_LOW, UPV_SPD_Unknown};
+  return speeds[speed & 3];
+}
 
-// One owner feeds the stream and invokes the callback. No shared packet list,
-// unbounded allocation, or assumptions about USB transfer/record boundaries.
+inline std::uint32_t little24(const std::uint8_t* p) {
+  return p[0] | (p[1] << 8) | (p[2] << 16);
+}
+inline std::uint64_t little56(const std::uint8_t* p) {
+  return little24(p) | (std::uint64_t(little24(p + 3)) << 24) | (std::uint64_t(p[6]) << 48);
+}
+
+// A complete transaction is validated before any of its packets are emitted.
+// The callback consumes borrowed data before the reader reuses the buffer.
 class ProtocolParser {
  public:
-  ProtocolParser(void* context, pfn_packet_handler callback)
-      : context_(context), callback_(callback) {}
+  ProtocolParser(void* context, pfn_packet_handler callback, UPV_CaptureSpeed speed)
+      : context_(context), callback_(callback), speed_(packet_speed(speed)) {}
   bool feed(const std::uint8_t* data, std::size_t size, std::uint64_t host_ns);
   bool started() const { return started_; }
-  bool stopped() const { return stopped_; }
+  bool finish();
   const std::string& error() const { return error_; }
 
  private:
-  bool fail(const std::string& error);
-  void emit_data(const std::uint8_t* record, std::size_t length, std::uint64_t host_ns);
-  void emit(std::uint32_t ticks, const void* data, std::size_t size,
-            long status, std::uint64_t host_ns);
+  static constexpr std::size_t max_packet = 1050;
+  static constexpr std::size_t max_group = 12 + 7 * (6 + max_packet);
+  bool fail(const char* error);
+  std::size_t record_size(const std::uint8_t* record);
+  bool decode(const std::uint8_t* record, std::size_t size, std::uint64_t host_ns);
+  void timestamp(std::uint64_t ticks, bool full, std::uint64_t host_ns);
+  void emit(const std::uint8_t* data, std::size_t size, int status) const;
   void* context_;
   pfn_packet_handler callback_;
-  std::array<std::uint8_t, 1056> record_{};
+  int speed_;
+  std::array<std::uint8_t, max_group> record_{};
   std::size_t used_ = 0;
-  std::size_t needed_ = 1;
-  std::uint32_t marker_ = 0;
-  std::size_t startup_bytes_ = 0;
-  bool started_ = false;
-  bool stopped_ = false;
-  bool have_time_ = false;
-  std::uint32_t last_ticks_ = 0;
-  std::uint64_t extended_ticks_ = 0;
-  std::uint64_t epoch_ns_ = 0;
-  std::uint64_t last_host_ns_ = 0;
-  std::uint64_t last_ns_ = 0;
+  bool started_ = false, have_time_ = false;
+  std::uint64_t epoch_ns_ = 0, last_ns_ = 0, ticks_ = 0, first_ticks_ = 0;
   std::string error_;
 };
 }  // namespace usbpv

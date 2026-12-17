@@ -29,8 +29,8 @@ Only CH56x sniffers are supported, not older FTDI models.
 1. Run `usbpv_capture list`. One available sniffer is selected automatically;
    with multiple devices, use a serial returned by `list` and pass `--serial`.
    Ask for the intended device if the task does not identify it.
-2. Select captured bus speed explicitly with `--speed low`, `full`, or `high`.
-   Infer it only from known target details; ask if unknown. The SuperSpeed
+2. With the v3 build use `--speed auto` when the speed is unknown or can
+   change. Fixed `--speed low`, `full`, and `high` are available. The SuperSpeed
    monitor connection does not determine the captured bus speed and cannot
    capture SuperSpeed bus traffic.
 3. Create the output directory and choose a fresh basename, typically under
@@ -78,14 +78,26 @@ exit, and inspect the summary. Ctrl+C is also supported. Allow output to drain;
 a forcibly terminated process cannot establish a complete capture. Readiness
 only indicates that the workload may begin, not that capture will succeed.
 
+## Firmware and IO
+
+The v3 build expects MCU firmware `2026.12.09.212` and loads a volatile FPGA
+image. See the checkout guide before upgrading a board. The vendor background
+service must release the device for native capture.
+
+Use `--io 1` for IO0 edges, `--io 2` for IO1, and `--io 3` for both. Use
+`--trigger-io 0:rising` to start saving on an input edge. Either channel and
+`rising`, `falling`, or `any` are supported. Wait for ready before asserting
+the signal. Duration includes the trigger wait. Check `triggered`,
+`io_events`, and the event sidecar before interpreting the result.
+
 ## Filters and fidelity
 
 - SOF and NAK are disabled by default. Enable SOF when frame timing matters.
   Enable NAK only for a short, tightly filtered investigation: NAK traffic can
   overwhelm the sniffer.
 - Hardware filters accept addresses 0..127, endpoints 0..15, and `*` wildcards.
-  Quote wildcards, for example `--accept "5:*"`. Use up to four `--accept`
-  pairs or four `--drop` pairs; the modes cannot be mixed. Avoid filters that
+  Quote wildcards, for example `--accept "5:*"`. Use up to eight `--accept`
+  pairs or eight `--drop` pairs; the modes cannot be mixed. Avoid filters that
   omit enumeration or address changes needed for the requested diagnosis.
 - `--max-packets` is an asynchronous threshold and can overshoot.
   `--idle-timeout` measures callback activity, including bus events.

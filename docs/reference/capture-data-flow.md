@@ -14,7 +14,7 @@ flowchart TD
     subgraph READER["Native reader thread"]
         RX["Async read ring: 512 KiB<br/>Windows: 8 × 64 KiB<br/>Linux: 32 × 16 KiB"]
         PARSE["Protocol parser"]
-        FRAG["Fragment / control-record buffer<br/>1,056 bytes"]
+        FRAG["Fragment / transaction buffer<br/>7,404 bytes"]
         VALID["Callback validation"]
         STAGE["Callback staging<br/>256 slots = 516 KiB"]
         RX --> PARSE
@@ -35,7 +35,7 @@ flowchart TD
         EVENT["Format bus-event JSONL"]
         BATCH --> TYPE
         TYPE -->|"USB packet"| PCAP
-        TYPE -->|"reset / suspend / overflow"| EVENT
+        TYPE -->|"bus / IO / loss"| EVENT
     end
 
     QUEUE -->|"copy up to 256 records under mutex"| BATCH
@@ -68,7 +68,7 @@ packets such as NAKs; copies use actual payload length.
 | --- | --- | --- |
 | Pending Windows reads | 524,288 bytes | [`capture_read_bytes`, `capture_read_count`, `Device::capture`](../../src/usbpv_native.cpp) |
 | Pending Linux reads | 524,288 bytes | [`capture_read_bytes`, `capture_read_count`, `Device::capture`](../../src/usbpv_native_linux.cpp) |
-| Parser fragment record | 1,056 bytes | [`ProtocolParser::record_`](../../src/usbpv_protocol.hpp) |
+| Parser fragment record | 7,404 bytes | [`ProtocolParser::record_`](../../src/usbpv_protocol.hpp) |
 | Reader callback staging | 528,384 bytes | [`CaptureContext::pending`, 256 slots](../../src/usbpv_capture_queue.hpp) |
 | Shared packet/event queue | 33,816,576 bytes by default | [`PacketQueue::slots_`, `PacketSlot`](../../src/usbpv_queue.hpp); capacity comes from [`kDefaultQueueCapacity` / `--queue-capacity`](../../src/usbpv_capture.cpp) |
 | Consumer batch | 528,384 bytes | [`writer_thread`, `batch(256)`](../../src/usbpv_capture.cpp) |
@@ -116,7 +116,7 @@ explicitly. `output_pending_peak_bytes` counts published pcapng bytes waiting
 for or inside a write and excludes the active producer block.
 
 The main control thread handles ready/stop files and capture limits. Shutdown
-disables acceptance, closes/joins the reader, stops the queue, then joins
+disables hardware capture, drains and joins the reader, stops the queue, then joins
 packet processing and its draining output workers before writing the final
 summary JSON. The diagram shows steady-state data flow; pcapng headers and
 ready/summary JSON are written separately during setup/shutdown.

@@ -34,6 +34,20 @@ Capture supports only CH56x sniffers; older FTDI sniffers are unsupported.
 Installation contains only the capture executable.
 See [native protocol details](../reference/native-protocol.md).
 
+### V3 firmware
+
+Both platforms require a USB Packet Viewer with `bcdDevice` in the `0x17xx`
+range and MCU firmware `2026.12.09.212`. Native capture verifies the version
+before loading the bundled volatile FPGA image. A different MCU version
+stops capture before configuration. No firmware is flashed automatically.
+
+Use the supplied v3 vendor tool's `usbpv3-cli list` to check the MCU. If it
+reports `upgrade_required`, use its documented `firmware upgrade --serial SN`
+command for the selected board with capture stopped and stable power. A newer
+board needs matching capture software. Once done, stop the vendor service
+with `usbpv3-cli service stop` to release its exclusive device handle before
+running `usbpv_capture`. The native executable runs independently of that service.
+
 ### Linux USB permissions
 
 Install the system libusb runtime (`libusb-1.0-0` on Debian/Ubuntu). The capture
@@ -73,9 +87,18 @@ New-Item -ItemType Directory -Force captures | Out-Null
 ```
 
 One available sniffer is selected automatically. With multiple devices, pass
-`--serial SN` using a serial returned by `list`. Choose `--speed low`, `full`,
-or `high` for the captured bus. The SuperSpeed monitor link is a separate
-connection to the capture computer; it does not change the captured bus speed.
+`--serial SN` using a serial returned by `list`. Supply `--speed auto` to
+follow hardware speed changes, or choose `low`, `full`, or `high` for a fixed
+bus. The monitor link to the capture computer has its own speed.
+
+Auto captures declare three pcapng interfaces. High, full and low packets
+use interface IDs 0, 1 and 2 respectively. Fixed captures use a single
+interface. Ready and summary JSON distinguish requested `speed` from
+`current_speed`, which can be `unknown` before lock. Summary fields
+`high_packets`, `full_packets` and `low_packets` count saved packets.
+The parser tracks speed through the startup flush. Later speed changes
+appear in the events file with `previous_speed` and `speed`. Packets with
+unknown speed or a mismatch in fixed mode count as capture loss.
 
 Output directories must already exist. Use a fresh basename for each capture;
 the pcapng, events, summary, ready, and stop paths must be distinct and must
@@ -104,7 +127,7 @@ The program also accepts Ctrl+C.
 
 Status lines on stdout are JSON objects (`help` prints plain text). For an
 output path `FILE`, the final summary is also written to `FILE.summary.json`;
-reset/suspend/overflow events go to `FILE.events.jsonl`. Diagnostics go to stderr.
+bus events, IO edges, and loss reports go to `FILE.events.jsonl`. Diagnostics go to stderr.
 A successful capture exits zero and reports `complete: true`; detected loss
 or errors produce a nonzero exit. Failures before capture starts may emit only
 an error object and no summary file. Treat `ready` as permission to begin the
@@ -114,7 +137,38 @@ The default duration is 30 seconds. `--duration 0` disables that limit;
 `--max-packets N`, `--idle-timeout SEC`, a stop file, or Ctrl+C can still stop
 capture. Packet-count stopping is checked asynchronously, so the final count
 can exceed the requested threshold. Idle timeout measures callback activity,
-including bus events, rather than only accepted data packets.
+including bus and IO events. Periodic hardware clock sync does not count
+as activity.
+
+## IO edges and triggering
+
+Use `--io 1` for IO0, `--io 2` for IO1, or `--io 3` for both. The default
+mask is zero. Each enabled input transition creates an `io_event` in the
+events file, independent of USB transaction filters. Inputs have no debounce.
+The `levels` and `changed` arrays are ordered IO0, IO1. A changed input at
+level 1 rose, and one at level 0 fell. `ticks` is the 56-bit hardware clock
+at 60 MHz. Use `seconds` and `nanoseconds` to correlate with the pcapng.
+
+```sh
+usbpv_capture capture --speed auto --io 3 --trigger-io 1:falling --duration 10 --output captures/edge.pcapng
+```
+
+`--trigger-io N:EDGE` automatically enables channel 0 or 1 in addition to
+the requested IO mask. Choose `rising`, `falling`, or `any`. The FPGA reports
+edges and the host starts saving at the first matching record after startup
+flushing. The trigger event itself is saved. The ready signal means the
+trigger is armed. Duration includes the wait, so start the signal after
+ready and allow enough time for the traffic of interest. Without a matching
+edge the command exits nonzero with `trigger_not_seen`. The summary reports
+`io_mask`, `io_events`, `trigger_io`, `triggered` and the number of skipped
+callbacks in `before_trigger`. Loss reports remain visible while armed.
+
+Short bursts of rapid edges can overflow the FPGA event queue. In an
+overflow record, `reason` bit 2 indicates merged events. `device_overflows`
+counts reports and `device_lost_events` sums their lost counts. Separate
+`dropped_reports` and `device_dropped_packets` counters cover discarded USB
+transaction groups. Either kind of report makes the capture incomplete.
+Enable only the channels you need when the other input is noisy.
 
 ## Buffering and platform tuning
 
@@ -154,8 +208,8 @@ guarantee lossless capture during a NAK storm.
 
 ## Packet filters and NAK capture
 
-The default packet mask is `0xEB`: ACK, ISO, STALL, PING, incomplete, and
-error packets are enabled; SOF and NAK are disabled. Use `--include-sof` when
+The default CLI mask `0xEB` maps to v3 transaction masks that exclude SOF
+and NAK. Use `--include-sof` when
 frame timing is relevant. Use `--include-nak` only for a short, tightly
 filtered capture, for example:
 
@@ -170,9 +224,10 @@ session still opens with corrupt packets, disconnect/reconnect or power-cycle
 the sniffer before retrying. Queue loss, oversized/corrupt callbacks, device
 overflow events, malformed native stream records, USB transport failures,
 and file write failures make the command return nonzero. Native shutdown
-waits for the stop response and reaps pending reads before releasing buffers.
+disables capture, checks the transmitted byte count and hardware loss
+counters, and reaps pending reads before releasing buffers.
 
 Run `usbpv_capture help` for all options. Address filters accept USB addresses
 0..127, endpoints 0..15, and `*` as a wildcard. Quote wildcard filters in the
-shell, for example `--accept "5:*"`. Up to four `--accept` or four `--drop`
+shell, for example `--accept "5:*"`. Up to eight `--accept` or eight `--drop`
 pairs can be sent to the hardware; the two modes cannot be combined.

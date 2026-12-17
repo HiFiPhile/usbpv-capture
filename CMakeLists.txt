@@ -25,13 +25,16 @@ if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set(USBPV_FPGA_HEADER "${CMAKE_CURRENT_BINARY_DIR}/usbpv_fpga.hpp")
   add_custom_command(OUTPUT "${USBPV_FPGA_HEADER}"
     COMMAND "${CMAKE_COMMAND}"
-      "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/vendor/linux-x64/libusbpv_lib.so"
+      "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/vendor/v3/capture.bin"
       "-DOUTPUT=${USBPV_FPGA_HEADER}"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed-fpga.cmake"
-    DEPENDS vendor/linux-x64/libusbpv_lib.so tools/embed-fpga.cmake
+    DEPENDS vendor/v3/capture.bin tools/embed-fpga.cmake
     VERBATIM)
-  target_sources(usbpv_capture PRIVATE src/usbpv_protocol.cpp "${USBPV_FPGA_HEADER}")
-  target_include_directories(usbpv_capture PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+  add_library(usbpv_v3 STATIC src/usbpv_v3.cpp src/usbpv_protocol.cpp "${USBPV_FPGA_HEADER}")
+  target_compile_features(usbpv_v3 PUBLIC cxx_std_17)
+  target_include_directories(usbpv_v3 PUBLIC include src PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+  target_compile_options(usbpv_v3 PRIVATE "$<TARGET_PROPERTY:usbpv_capture,COMPILE_OPTIONS>")
+  target_link_libraries(usbpv_capture PRIVATE usbpv_v3)
 endif()
 if(WIN32)
   target_sources(usbpv_capture PRIVATE src/usbpv_native.cpp)
@@ -50,16 +53,26 @@ if(BUILD_TESTING)
   add_test(NAME cli COMMAND "${CMAKE_COMMAND}"
     "-DEXE=$<TARGET_FILE:usbpv_capture>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_test.cmake")
+  add_executable(usbpv_replay tests/v3_replay.cpp src/usbpv_capture.cpp src/usbpv_output.cpp)
+  target_link_libraries(usbpv_replay PRIVATE usbpv_v3)
+  if(MINGW)
+    target_link_options(usbpv_replay PRIVATE -static)
+  elseif(UNIX)
+    target_link_libraries(usbpv_replay PRIVATE pthread)
+  endif()
+  add_test(NAME v3_replay COMMAND "${CMAKE_COMMAND}"
+    "-DEXE=$<TARGET_FILE:usbpv_replay>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/v3_replay.cmake")
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(usbpv_native_linux_test tests/native_linux_test.cpp
-      src/usbpv_native_linux.cpp src/usbpv_protocol.cpp "${USBPV_FPGA_HEADER}")
+      src/usbpv_native_linux.cpp)
     target_compile_features(usbpv_native_linux_test PRIVATE cxx_std_17)
     target_include_directories(usbpv_native_linux_test PRIVATE include src
       "${CMAKE_CURRENT_BINARY_DIR}")
     # Link only the fake USB API: a missing stub must fail at link time rather
     # than accidentally opening real hardware during CTest.
     target_include_directories(usbpv_native_linux_test SYSTEM PRIVATE ${LIBUSB_INCLUDE_DIRS})
-    target_link_libraries(usbpv_native_linux_test PRIVATE pthread)
+    target_link_libraries(usbpv_native_linux_test PRIVATE usbpv_v3 pthread)
     add_test(NAME native_linux COMMAND usbpv_native_linux_test)
     set_tests_properties(native_linux PROPERTIES TIMEOUT 20)
   endif()
@@ -70,7 +83,8 @@ if(BUILD_TESTING)
     target_link_options(usbpv_device_scan_test PRIVATE -static)
   endif()
   add_test(NAME device_scan COMMAND usbpv_device_scan_test)
-  add_executable(usbpv_protocol_test tests/protocol_test.cpp src/usbpv_protocol.cpp)
+  add_executable(usbpv_protocol_test tests/protocol_test.cpp)
+  target_link_libraries(usbpv_protocol_test PRIVATE usbpv_v3)
   target_compile_features(usbpv_protocol_test PRIVATE cxx_std_17)
   target_include_directories(usbpv_protocol_test PRIVATE include src)
   if(MINGW)

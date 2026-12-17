@@ -1,4 +1,4 @@
-"""Opt-in hardware regression: active HS traffic must already be running.
+"""Opt-in hardware regression: active USB traffic with regular SOFs must already be running.
 
 python tests/hardware_native.py --exe build/usbpv_capture.exe --output build/soak
 Never runs the vendor capture library or changes the USB device under test.
@@ -15,6 +15,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", required=True, type=Path)
     ap.add_argument("--output", required=True, type=Path)
+    ap.add_argument("--speed", choices=("auto", "high", "full", "low"), default="auto")
+    ap.add_argument("--io", type=int, choices=range(4), default=0)
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--seconds", type=float, default=20)
     ap.add_argument("--restarts", type=int, default=50)
@@ -22,18 +24,19 @@ def main():
     args = ap.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     results = []
+    base = [str(args.exe.resolve()), "capture", "--speed", args.speed, "--io", str(args.io)]
 
     def capture(name, *options):
         path = args.output / (name + ".pcapng")
-        command = [str(args.exe.resolve()), "capture", "--speed", "high",
-                   "--output", str(path), *map(str, options)]
+        command = [*base, "--output", str(path), *map(str, options)]
         proc = subprocess.run(command, capture_output=True, text=True, timeout=60,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         (args.output / (name + ".log")).write_text(proc.stdout + proc.stderr)
         if proc.returncode:
             raise RuntimeError(f"{name}: exit {proc.returncode}: {proc.stdout} {proc.stderr}")
         summary = json.loads(Path(str(path) + ".summary.json").read_text())
-        if not summary["complete"]:
+        if (not summary["complete"] or summary["io_mask"] != args.io or
+                summary["packets"] != sum(summary[f"{s}_packets"] for s in ("high", "full", "low"))):
             raise RuntimeError(f"{name}: incomplete {summary}")
         results.append(summary)
         print(name, summary["packets"], summary["reason"], flush=True)
@@ -54,7 +57,7 @@ def main():
         raise RuntimeError(f"packet-count stop failed: {summary}")
     # File-open failure happens after capture startup; the next capture must
     # still work, proving that this early-exit path closed the reader.
-    command = [str(args.exe.resolve()), "capture", "--speed", "high", "--duration", "1",
+    command = [*base, "--duration", "1",
                "--output", str(args.output / "missing-directory" / "failed.pcapng")]
     failure = subprocess.run(command, capture_output=True, text=True, timeout=10,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -66,7 +69,7 @@ def main():
     stop = args.output / "idle.stop"
     ready = args.output / "idle.ready"
     path = args.output / "file-stop.pcapng"
-    command = [str(args.exe.resolve()), "capture", "--speed", "high", "--duration", "3",
+    command = [*base, "--duration", "3",
                "--accept", "127:15", "--output", str(path),
                "--stop-file", str(stop), "--ready-file", str(ready)]
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -98,23 +101,28 @@ def main():
         path = args.output / f"soak-{i:02}.pcapng"
         cmd = [args.tshark, "-r", str(path), "-T", "fields", "-e", "frame.time_epoch",
                "-e", "usbll.pid", "-e", "usbll.crc5.wrong", "-e", "usbll.crc16.wrong",
-               "-e", "usbll.invalid_pid"]
+               "-e", "usbll.invalid_pid", "-e", "frame.interface_id"]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         errors = regressions = packets = 0
         last = None
         pids = collections.Counter()
+        interfaces = collections.Counter()
         for line in proc.stdout:
             fields = line.rstrip("\n").split("\t")
-            fields += [""] * (5 - len(fields))
+            fields += [""] * (6 - len(fields))
             stamp = int(fields[0].replace(".", ""))
             if last is not None and stamp < last:
                 regressions += 1
             last = stamp
             packets += 1
             pids[fields[1]] += 1
-            errors += any(fields[2:])
-        if proc.wait() or errors or regressions or not packets:
+            errors += any(fields[2:5])
+            interfaces[int(fields[5])] += 1
+        expected = ({j: results[i][f"{s}_packets"] for j, s in enumerate(("high", "full", "low"))}
+                    if args.speed == "auto" else {0: results[i]["packets"]})
+        if (proc.wait() or errors or regressions or not packets or packets != results[i]["packets"]
+                or any(interfaces[j] != count for j, count in expected.items())):
             raise RuntimeError(f"{path}: packets={packets}, CRC/PID errors={errors}, time regressions={regressions}")
         print(path.name, "CRC/PID/timestamps passed", dict(pids), flush=True)
     (args.output / "results.json").write_text(json.dumps(results, indent=2))
